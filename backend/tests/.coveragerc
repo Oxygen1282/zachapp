@@ -1,0 +1,14 @@
+[run]
+source = /app/app
+branch = True
+# Async SQLAlchemy runs code inside greenlets; without this, coverage loses
+# track after the first database call and reports most service code as missed.
+concurrency = greenlet, thread
+omit =
+    /app/app/alembic/*
+
+[report]
+show_missing = True
+skip_covered = False
+precision = 1
+fail_under = 90

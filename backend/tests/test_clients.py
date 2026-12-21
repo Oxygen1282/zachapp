@@ -1,0 +1,202 @@
+"""
+Clients page: /clients routes — create (with addresses), list order, get,
+edit (address replacement), and guarded delete.
+"""
+
+import secrets
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from sqlalchemy import func, select
+from sqlalchemy.orm import selectinload
+
+from conftest import reload
+from models.client import Client
+from models.client_address import ClientAddress
+from models.estimate import Estimate
+from models.job import Job
+
+ADDR_1 = {"street": "1 Main St", "street_line2": "Apt 2", "city": "Boise",
+          "state": "ID", "zip": "83702"}
+ADDR_2 = {"street": "9 Oak Ave", "street_line2": None, "city": "Meridian",
+          "state": "ID", "zip": "83642"}
+
+
+def client_payload(**overrides):
+    data = {"name": "Jane Doe", "phone": "555-1234", "email": "jane@x.com",
+            "addresses": [ADDR_1, ADDR_2]}
+    data.update(overrides)
+    return data
+
+
+async def address_count(db, client_id):
+    return (await db.execute(select(func.count()).select_from(ClientAddress)
+                             .where(ClientAddress.client_id == client_id))).scalar_one()
+
+
+# ---------------------------------------------------------------------------
+# Create
+# ---------------------------------------------------------------------------
+
+async def test_create_client_with_addresses(client, db, manager_h):
+    before = datetime.now(timezone.utc)
+    r = await client.post("/clients/", json=client_payload(), headers=manager_h)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["name"] == "Jane Doe"
+    assert body["phone"] == "555-1234"
+    assert body["email"] == "jane@x.com"
+    assert len(body["addresses"]) == 2
+    streets = {a["street"] for a in body["addresses"]}
+    assert streets == {"1 Main St", "9 Oak Ave"}
+    assert all("id" in a for a in body["addresses"])
+
+    row = await reload(db, Client, body["id"])
+    assert row.last_modified >= before - timedelta(seconds=1)
+    assert await address_count(db, body["id"]) == 2
+
+
+async def test_create_client_minimal(client, manager_h):
+    r = await client.post("/clients/", json={"name": "Just A Name"}, headers=manager_h)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["phone"] is None and body["email"] is None
+    assert body["addresses"] == []
+
+
+async def test_create_client_requires_name(client, manager_h):
+    r = await client.post("/clients/", json={"phone": "1"}, headers=manager_h)
+    assert r.status_code == 422
+
+
+@pytest.mark.parametrize("missing", ["street", "city", "state", "zip"])
+async def test_create_client_address_requires_fields(client, manager_h, missing):
+    addr = dict(ADDR_2)
+    del addr[missing]
+    r = await client.post("/clients/", json=client_payload(addresses=[addr]), headers=manager_h)
+    assert r.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# List / get
+# ---------------------------------------------------------------------------
+
+async def test_list_clients_most_recently_modified_first(client, manager_h, employee_h):
+    a = (await client.post("/clients/", json=client_payload(name="A"), headers=manager_h)).json()
+    b = (await client.post("/clients/", json=client_payload(name="B"), headers=manager_h)).json()
+
+    r = await client.get("/clients/", headers=employee_h)
+    assert [c["id"] for c in r.json()] == [b["id"], a["id"]]
+
+    # Editing A bumps it back to the top.
+    await client.put(f"/clients/{a['id']}", json=client_payload(name="A2"), headers=manager_h)
+    r = await client.get("/clients/", headers=employee_h)
+    assert [c["id"] for c in r.json()] == [a["id"], b["id"]]
+
+
+async def test_list_clients_includes_addresses(client, manager_h, make_client):
+    await make_client()
+    r = await client.get("/clients/", headers=manager_h)
+    assert len(r.json()[0]["addresses"]) == 1
+
+
+async def test_get_client(client, employee_h, make_client):
+    c = await make_client(name="Fetch Me")
+    r = await client.get(f"/clients/{c.id}", headers=employee_h)
+    assert r.status_code == 200
+    assert r.json()["name"] == "Fetch Me"
+    assert r.json()["addresses"][0]["city"] == "Boise"
+
+
+async def test_get_client_not_found(client, employee_h):
+    r = await client.get("/clients/9999", headers=employee_h)
+    assert r.status_code == 404
+    assert r.json()["detail"] == "Client not found"
+
+
+# ---------------------------------------------------------------------------
+# Edit
+# ---------------------------------------------------------------------------
+
+async def test_update_client_fields_and_replace_addresses(client, db, manager_h, make_client):
+    c = await make_client()
+    old_addr_id = c.addresses[0].id
+    old_modified = c.last_modified
+
+    r = await client.put(f"/clients/{c.id}",
+                         json=client_payload(name="New Name", phone=None, email="new@x.com",
+                                             addresses=[ADDR_2]),
+                         headers=manager_h)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["name"] == "New Name"
+    assert body["phone"] is None
+    assert body["email"] == "new@x.com"
+    assert [a["street"] for a in body["addresses"]] == ["9 Oak Ave"]
+
+    # The old address row is gone from the database, not just unlinked.
+    assert await reload(db, ClientAddress, old_addr_id) is None
+    assert await address_count(db, c.id) == 1
+    assert (await reload(db, Client, c.id)).last_modified > old_modified
+
+
+async def test_update_client_can_remove_all_addresses(client, db, manager_h, make_client):
+    c = await make_client()
+    r = await client.put(f"/clients/{c.id}", json=client_payload(addresses=[]), headers=manager_h)
+    assert r.status_code == 200
+    assert r.json()["addresses"] == []
+    assert await address_count(db, c.id) == 0
+
+
+async def test_update_client_does_not_change_existing_job_addresses(
+        client, db, manager_h, make_client, make_job):
+    """Jobs freeze the address text when created; editing the client later must
+    not rewrite where past jobs happened."""
+    c = await make_client()
+    job = await make_job(client=c, address="1 Main St, Boise, ID 83702")
+    await client.put(f"/clients/{c.id}", json=client_payload(addresses=[ADDR_2]),
+                     headers=manager_h)
+    assert (await reload(db, Job, job.id)).address == "1 Main St, Boise, ID 83702"
+
+
+async def test_update_client_not_found(client, manager_h):
+    r = await client.put("/clients/9999", json=client_payload(), headers=manager_h)
+    assert r.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Delete
+# ---------------------------------------------------------------------------
+
+async def test_delete_client_removes_client_and_addresses(client, db, manager_h, make_client):
+    c = await make_client(addresses=[ADDR_1, ADDR_2])
+    r = await client.delete(f"/clients/{c.id}", headers=manager_h)
+    assert r.status_code == 200
+    assert r.json() == {"message": "Client deleted"}
+    assert await reload(db, Client, c.id) is None
+    assert await address_count(db, c.id) == 0
+
+
+async def test_delete_client_with_jobs_blocked(client, db, manager_h, make_job, make_client):
+    c = await make_client()
+    await make_job(client=c)
+    r = await client.delete(f"/clients/{c.id}", headers=manager_h)
+    assert r.status_code == 400
+    assert "still has jobs" in r.json()["detail"]
+    assert await reload(db, Client, c.id) is not None
+
+
+async def test_delete_client_with_estimates_blocked(client, db, manager_h, make_client):
+    c = await make_client()
+    db.add(Estimate(client_id=c.id, address="x", job_type="Rad Power Washing",
+                    public_token=secrets.token_urlsafe(16)))
+    await db.commit()
+    r = await client.delete(f"/clients/{c.id}", headers=manager_h)
+    assert r.status_code == 400
+    assert "estimate" in r.json()["detail"].lower()
+    assert await reload(db, Client, c.id) is not None
+
+
+async def test_delete_client_not_found(client, manager_h):
+    r = await client.delete("/clients/9999", headers=manager_h)
+    assert r.status_code == 404

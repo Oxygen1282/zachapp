@@ -1,0 +1,305 @@
+"""
+Customer estimate page (public, no login): /public/estimates/{token} — view
+(first-view stamp + notification), approve (signature), request changes, PDF.
+The token in the URL is the only credential.
+"""
+
+from datetime import datetime, timezone
+
+import pytest
+from sqlalchemy import func, select
+
+from conftest import SAMPLE_ITEMS, reload
+from models.estimate import Estimate
+from models.notification import Notification
+
+YEAR = str(datetime.now(timezone.utc).year)
+
+
+async def sent_estimate(client, owner_h, make_client, name="Jane Doe", **overrides):
+    """Create + send an estimate through the owner API; returns its JSON."""
+    c = await make_client(name=name, email="jane@x.com")
+    payload = {
+        "client_id": c.id,
+        "client_address_id": c.addresses[0].id,
+        "estimate_title": "Spring wash",
+        "disclaimer": "Valid 30 days",
+        "items": SAMPLE_ITEMS,
+    }
+    payload.update(overrides)
+    e = (await client.post("/estimates/", json=payload, headers=owner_h)).json()
+    r = await client.post(f"/estimates/{e['id']}/send", headers=owner_h)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+async def draft_estimate(client, owner_h, make_client):
+    c = await make_client()
+    return (await client.post("/estimates/", json={
+        "client_id": c.id, "client_address_id": c.addresses[0].id, "items": SAMPLE_ITEMS,
+    }, headers=owner_h)).json()
+
+
+async def notifications(db):
+    return (await db.execute(select(Notification).order_by(Notification.id))).scalars().all()
+
+
+async def set_status(db, est_id, status):
+    e = await reload(db, Estimate, est_id)
+    e.status = status
+    await db.commit()
+
+
+# ---------------------------------------------------------------------------
+# View
+# ---------------------------------------------------------------------------
+
+async def test_public_view_shows_customer_fields_only(client, owner_h, make_client):
+    e = await sent_estimate(client, owner_h, make_client)
+    r = await client.get(f"/public/estimates/{e['public_token']}")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["client_name"] == "Jane Doe"
+    assert body["estimate_number"] == f"{YEAR}001"
+    assert body["status"] == "Awaiting Response"
+    assert body["address"] == e["address"]
+    assert body["estimate_title"] == "Spring wash"
+    assert body["disclaimer"] == "Valid 30 days"
+    assert body["total"] == pytest.approx(250.0)
+    assert len(body["items"]) == 2
+    # Internal fields must never reach the public page.
+    for internal in ("id", "client_id", "job_id", "public_token", "pdf_path",
+                     "change_request", "is_archived", "tax_location_id"):
+        assert internal not in body
+
+
+async def test_first_view_stamps_and_notifies_once(client, db, owner_h, make_client):
+    e = await sent_estimate(client, owner_h, make_client, name="Jane Doe")
+    await client.get(f"/public/estimates/{e['public_token']}")
+    row = await reload(db, Estimate, e["id"])
+    first = row.first_viewed_at
+    assert first is not None
+
+    await client.get(f"/public/estimates/{e['public_token']}")
+    assert (await reload(db, Estimate, e["id"])).first_viewed_at == first
+
+    notes = await notifications(db)
+    assert len(notes) == 1
+    assert notes[0].type == "Estimates"
+    assert notes[0].audience == "owner"
+    assert notes[0].notification_message == "Est #001: Jane Doe opened the estimate."
+
+
+async def test_public_view_unknown_token(client):
+    r = await client.get("/public/estimates/does-not-exist")
+    assert r.status_code == 404
+    assert r.json()["detail"] == "Estimate not found"
+
+
+async def test_public_view_archived_estimate_is_hidden(client, db, owner_h, make_client):
+    e = await sent_estimate(client, owner_h, make_client)
+    await client.post(f"/estimates/{e['id']}/toggle-archive", headers=owner_h)
+    r = await client.get(f"/public/estimates/{e['public_token']}")
+    assert r.status_code == 404
+    assert await notifications(db) == []
+
+
+async def test_public_view_of_draft_is_404(client, db, owner_h, make_client):
+    """EXPECTED TO FAIL until fixed: drafts must not be reachable by link."""
+    e = await draft_estimate(client, owner_h, make_client)
+    r = await client.get(f"/public/estimates/{e['public_token']}")
+    assert r.status_code == 404
+    assert (await reload(db, Estimate, e["id"])).first_viewed_at is None
+
+
+# ---------------------------------------------------------------------------
+# Approve
+# ---------------------------------------------------------------------------
+
+async def test_approve_estimate(client, db, owner_h, make_client):
+    e = await sent_estimate(client, owner_h, make_client, name="Jane Doe")
+    before = datetime.now(timezone.utc)
+    r = await client.post(f"/public/estimates/{e['public_token']}/approve",
+                          json={"signature": "  Jane Doe  "})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["status"] == "Approved"
+    assert body["signature"] == "Jane Doe"          # trimmed
+
+    row = await reload(db, Estimate, e["id"])
+    assert row.status == "Approved"
+    assert row.signature == "Jane Doe"
+    assert row.signed_date >= before.replace(microsecond=0)
+
+    notes = await notifications(db)
+    assert [n.notification_message for n in notes] == ["Est #001: Jane Doe approved the estimate."]
+
+
+async def test_approve_regenerates_pdf_with_approval(client, db, owner_h, make_client):
+    """EXPECTED TO FAIL until fixed: the PDF must be rebuilt with the APPROVED
+    watermark and signature when the customer approves."""
+    e = await sent_estimate(client, owner_h, make_client)
+    path = (await reload(db, Estimate, e["id"])).pdf_path
+    with open(path, "rb") as f:
+        before = f.read()
+    await client.post(f"/public/estimates/{e['public_token']}/approve",
+                      json={"signature": "Jane Doe"})
+    new_path = (await reload(db, Estimate, e["id"])).pdf_path
+    with open(new_path, "rb") as f:
+        after = f.read()
+    assert after != before
+
+
+@pytest.mark.parametrize("signature", ["", "   "])
+async def test_approve_requires_signature(client, db, owner_h, make_client, signature):
+    e = await sent_estimate(client, owner_h, make_client)
+    r = await client.post(f"/public/estimates/{e['public_token']}/approve",
+                          json={"signature": signature})
+    assert r.status_code == 400
+    assert r.json()["detail"] == "A signature is required to approve"
+    assert (await reload(db, Estimate, e["id"])).status == "Awaiting Response"
+
+
+@pytest.mark.parametrize("status", ["Approved", "Awaiting Changes"])
+async def test_approve_only_when_awaiting_response(client, db, owner_h, make_client, status):
+    e = await sent_estimate(client, owner_h, make_client)
+    await set_status(db, e["id"], status)
+    r = await client.post(f"/public/estimates/{e['public_token']}/approve",
+                          json={"signature": "Jane"})
+    assert r.status_code == 400
+    assert r.json()["detail"] == "This estimate is not awaiting a response"
+
+
+async def test_approve_draft_rejected(client, db, owner_h, make_client):
+    e = await draft_estimate(client, owner_h, make_client)
+    r = await client.post(f"/public/estimates/{e['public_token']}/approve",
+                          json={"signature": "Jane"})
+    assert r.status_code in (400, 404)
+    assert (await reload(db, Estimate, e["id"])).status == "Draft"
+
+
+async def test_approve_archived_is_404(client, owner_h, make_client):
+    e = await sent_estimate(client, owner_h, make_client)
+    await client.post(f"/estimates/{e['id']}/toggle-archive", headers=owner_h)
+    r = await client.post(f"/public/estimates/{e['public_token']}/approve",
+                          json={"signature": "Jane"})
+    assert r.status_code == 404
+
+
+async def test_approve_unknown_token(client):
+    r = await client.post("/public/estimates/nope/approve", json={"signature": "Jane"})
+    assert r.status_code == 404
+
+
+async def test_approve_missing_body(client, owner_h, make_client):
+    e = await sent_estimate(client, owner_h, make_client)
+    r = await client.post(f"/public/estimates/{e['public_token']}/approve", json={})
+    assert r.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# Request changes
+# ---------------------------------------------------------------------------
+
+async def test_request_changes(client, db, owner_h, make_client):
+    e = await sent_estimate(client, owner_h, make_client, name="Jane Doe")
+    r = await client.post(f"/public/estimates/{e['public_token']}/request-changes",
+                          json={"change_request": "  Please add the deck.  "})
+    assert r.status_code == 200
+    assert r.json()["status"] == "Awaiting Changes"
+    row = await reload(db, Estimate, e["id"])
+    assert row.status == "Awaiting Changes"
+    assert row.change_request == "Please add the deck."
+    notes = await notifications(db)
+    assert [n.notification_message for n in notes] == ["Est #001: Jane Doe requested changes."]
+
+
+async def test_request_changes_then_owner_edits_and_resends(client, db, owner_h, make_client,
+                                                            fake_email):
+    e = await sent_estimate(client, owner_h, make_client)
+    await client.post(f"/public/estimates/{e['public_token']}/request-changes",
+                      json={"change_request": "cheaper please"})
+    row = await reload(db, Estimate, e["id"])
+    address_id = await row_address_id(db, row)
+    edit = await client.put(f"/estimates/{e['id']}", json={
+        "client_id": row.client_id,
+        "client_address_id": address_id,
+        "items": [{"name": "House Wash", "unit_price": 80.0, "quantity": 2}],
+    }, headers=owner_h)
+    assert edit.status_code == 200
+    assert edit.json()["total"] == pytest.approx(160.0)
+    resend = await client.post(f"/estimates/{e['id']}/send", headers=owner_h)
+    assert resend.status_code == 200
+    assert resend.json()["status"] == "Awaiting Response"
+    approve = await client.post(f"/public/estimates/{e['public_token']}/approve",
+                                json={"signature": "Jane"})
+    assert approve.status_code == 200
+
+
+async def row_address_id(db, estimate):
+    from models.client_address import ClientAddress
+    return (await db.execute(select(ClientAddress.id)
+                             .where(ClientAddress.client_id == estimate.client_id))).scalars().first()
+
+
+@pytest.mark.parametrize("message", ["", "   "])
+async def test_request_changes_requires_message(client, db, owner_h, make_client, message):
+    e = await sent_estimate(client, owner_h, make_client)
+    r = await client.post(f"/public/estimates/{e['public_token']}/request-changes",
+                          json={"change_request": message})
+    assert r.status_code == 400
+    assert (await reload(db, Estimate, e["id"])).status == "Awaiting Response"
+
+
+@pytest.mark.parametrize("status", ["Approved", "Awaiting Changes"])
+async def test_request_changes_only_when_awaiting_response(client, db, owner_h, make_client,
+                                                           status):
+    e = await sent_estimate(client, owner_h, make_client)
+    await set_status(db, e["id"], status)
+    r = await client.post(f"/public/estimates/{e['public_token']}/request-changes",
+                          json={"change_request": "x"})
+    assert r.status_code == 400
+
+
+async def test_request_changes_unknown_token(client):
+    r = await client.post("/public/estimates/nope/request-changes",
+                          json={"change_request": "x"})
+    assert r.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Public PDF
+# ---------------------------------------------------------------------------
+
+async def test_public_pdf(client, owner_h, make_client):
+    e = await sent_estimate(client, owner_h, make_client)
+    r = await client.get(f"/public/estimates/{e['public_token']}/pdf")
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "application/pdf"
+    assert r.content[:4] == b"%PDF"
+
+
+async def test_public_pdf_draft_is_404(client, owner_h, make_client):
+    e = await draft_estimate(client, owner_h, make_client)
+    r = await client.get(f"/public/estimates/{e['public_token']}/pdf")
+    assert r.status_code == 404
+
+
+async def test_public_pdf_archived_is_404(client, owner_h, make_client):
+    e = await sent_estimate(client, owner_h, make_client)
+    await client.post(f"/estimates/{e['id']}/toggle-archive", headers=owner_h)
+    r = await client.get(f"/public/estimates/{e['public_token']}/pdf")
+    assert r.status_code == 404
+
+
+async def test_public_pdf_missing_file_is_404(client, db, owner_h, make_client):
+    import os
+    e = await sent_estimate(client, owner_h, make_client)
+    os.remove((await reload(db, Estimate, e["id"])).pdf_path)
+    r = await client.get(f"/public/estimates/{e['public_token']}/pdf")
+    assert r.status_code == 404
+
+
+async def test_public_pdf_unknown_token(client):
+    r = await client.get("/public/estimates/nope/pdf")
+    assert r.status_code == 404
