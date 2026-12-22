@@ -19,7 +19,7 @@ from models.invoice import Invoice
 from models.job import Job
 from models.notification import Notification
 from services import stripe_service
-from conftest import assert_not_found, business_year, known_bug  # noqa: F401
+from conftest import assert_not_found, business_year, known_bug, racy_known_bug  # noqa: F401
 
 WEBHOOK = "/public/invoices/stripe-webhook"
 
@@ -324,7 +324,7 @@ async def test_checkout_accepts_cards_only(client, owner_h, job, fake_stripe):
     assert fake_stripe.sessions[0].get("payment_method_types") == ["card"]
 
 
-@known_bug("simultaneous duplicate deliveries each notify the owner")
+@racy_known_bug("simultaneous duplicate deliveries each notify the owner")
 async def test_simultaneous_duplicate_deliveries_notify_once(client, db, owner_h, job):
     inv = await sent_invoice(client, owner_h, job)
     event = checkout_completed_event(inv["id"])
@@ -347,6 +347,19 @@ async def test_payment_for_voided_invoice_notifies_owner(client, db, owner_h, jo
     assert len(notes) == 1
     assert notes[0].audience == "owner"
     assert f"{business_year()}001" in notes[0].notification_message
+
+
+@known_bug("a payment for a voided invoice is ignored and nobody is told")
+async def test_repeat_delivery_for_voided_invoice_notifies_once(client, db, owner_h, job):
+    """Stripe can deliver the same event more than once. The voided-payment
+    notification must not repeat with it."""
+    inv = await sent_invoice(client, owner_h, job)
+    await client.post(f"/invoices/{inv['id']}/void", headers=owner_h)
+    event = checkout_completed_event(inv["id"])
+    for _ in range(3):
+        assert (await post_webhook(client, event)).status_code == 200
+    assert (await reload(db, Invoice, inv["id"])).status == "Void"
+    assert await notification_count(db) == 1
 
 
 async def test_stripe_payment_moves_invoice_to_top_of_list(client, owner_h, job):

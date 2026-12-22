@@ -10,7 +10,7 @@ from sqlalchemy import func, select
 
 from models.notification import Notification
 from models.notification_read import NotificationRead
-from conftest import assert_not_found, business_year, known_bug  # noqa: F401
+from conftest import assert_not_found, business_year, known_bug, racy_known_bug  # noqa: F401
 
 
 async def read_count(db, user_id=None):

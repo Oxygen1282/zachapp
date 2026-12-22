@@ -9,7 +9,7 @@ from conftest import SAMPLE_ITEMS, reload
 from models.estimate import Estimate
 from models.tax_location import TaxLocation
 from services.tax_location_service import format_tax_label
-from conftest import assert_not_found, business_year, known_bug  # noqa: F401
+from conftest import assert_not_found, business_year, known_bug, racy_known_bug  # noqa: F401
 
 
 async def test_create_tax_location(client, db, owner_h):

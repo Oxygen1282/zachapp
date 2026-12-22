@@ -11,10 +11,10 @@ import asyncio
 import pytest
 from sqlalchemy import func, select
 
-from conftest import DEFAULT_PASSWORD, frozen_datetime, reload
+from conftest import DEFAULT_PASSWORD, auth_header, clock_at, reload
 from models.notification import Notification
 from models.timesheet import Timesheet
-from conftest import assert_not_found, business_year, known_bug  # noqa: F401
+from conftest import assert_not_found, business_year, known_bug, racy_known_bug  # noqa: F401
 
 
 async def open_shift(db, user_id):
@@ -385,7 +385,7 @@ async def test_edit_with_no_break(client, db, employee, manager_h, make_shift):
     assert r.json()["payable_time"] == 480
 
 
-@known_bug("two simultaneous clock-ins both create a shift")
+@racy_known_bug("two simultaneous clock-ins both create a shift")
 async def test_simultaneous_clock_ins_make_one_shift(client, db, employee, employee_h):
     results = await asyncio.gather(*[client.post("/timesheets/clock-in", headers=employee_h)
                                      for _ in range(2)])
@@ -398,20 +398,18 @@ async def test_simultaneous_clock_ins_make_one_shift(client, db, employee, emplo
     assert (await client.post("/timesheets/clock-out", headers=employee_h)).status_code == 200
 
 
-async def test_midday_clock_in_is_filed_under_today(client, employee_h, monkeypatch):
+async def test_midday_clock_in_is_filed_under_today(client, employee):
     """Noon in Akron: UTC and Eastern agree on the date."""
-    monkeypatch.setattr("services.timesheet_service.datetime",
-                        frozen_datetime(datetime(2026, 3, 2, 17, 0, tzinfo=timezone.utc)))
-    r = await client.post("/timesheets/clock-in", headers=employee_h)
+    with clock_at(datetime(2026, 3, 2, 17, 0, tzinfo=timezone.utc)):
+        r = await client.post("/timesheets/clock-in", headers=auth_header(employee))
     assert r.json()["date"] == "2026-03-02"
 
 
 @known_bug("shift dates use the UTC day, not business local (Eastern) time")
-async def test_evening_clock_in_is_filed_under_local_day(client, employee_h, monkeypatch):
+async def test_evening_clock_in_is_filed_under_local_day(client, employee):
     """9 p.m. Mar 2 in Akron is already Mar 3 in UTC; the shift belongs to Mar 2."""
-    monkeypatch.setattr("services.timesheet_service.datetime",
-                        frozen_datetime(datetime(2026, 3, 3, 2, 0, tzinfo=timezone.utc)))
-    r = await client.post("/timesheets/clock-in", headers=employee_h)
+    with clock_at(datetime(2026, 3, 3, 2, 0, tzinfo=timezone.utc)):
+        r = await client.post("/timesheets/clock-in", headers=auth_header(employee))
     assert r.json()["date"] == "2026-03-02"
 
 

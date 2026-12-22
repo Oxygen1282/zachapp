@@ -14,7 +14,7 @@ from models.estimate import Estimate
 from models.invoice import Invoice
 from models.job import Job
 from models.job_finances import JobFinances
-from conftest import assert_not_found, business_year, known_bug  # noqa: F401
+from conftest import assert_not_found, business_year, known_bug, racy_known_bug  # noqa: F401
 
 DEFAULT_STATUS = "New (No Estimates)"
 

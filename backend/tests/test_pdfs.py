@@ -43,8 +43,8 @@ def make_estimate(**overrides):
     est = Estimate(
         client_id=1, status="Awaiting Response", estimate_number="2026007",
         estimate_title="Spring wash", disclaimer="Valid 30 days", date_sent=ISSUED,
-        address="1 Main St", job_type="Rad Power Washing", tax_name=None,
-        tax_percentage=None, subtotal=250.0, tax_amount=0.0, total=250.0,
+        address="1 Main St", job_type="Rad Power Washing", tax_name="Akron",
+        tax_percentage=6.0, subtotal=250.0, tax_amount=15.0, total=265.0,
         public_token=secrets.token_urlsafe(8), signature=None, signed_date=None,
     )
     est.items = [EstimateItem(name="House Wash", description="Front", unit_price=125.0,
@@ -153,6 +153,27 @@ def test_invoice_dates_use_business_local_day():
     assert "Issued Mar 02, 2026" in text
 
 
+# Every other date the PDFs print, at 9 p.m. in Akron (already the next day in
+# UTC). Each needs its own case: fixing only the issued date must not pass.
+NINE_PM_MAR_2 = datetime(2026, 3, 3, 2, 0, tzinfo=timezone.utc)
+
+
+@known_bug("PDF dates use the UTC day, not business local (Eastern) time")
+@pytest.mark.parametrize("render, expected", [
+    (lambda: invoice_text(date_issued=NINE_PM_MAR_2, due_type="days", due_days=15),
+     "Due Mar 17, 2026"),
+    (lambda: invoice_text(status="Paid", date_paid=NINE_PM_MAR_2), "Paid Mar 02, 2026"),
+    (lambda: estimate_text(date_sent=NINE_PM_MAR_2), "Sent Mar 02, 2026"),
+    (lambda: estimate_text(status="Approved", signature="Pat Signer", signed_date=NINE_PM_MAR_2,
+                           date_sent=datetime(2026, 2, 20, 15, tzinfo=timezone.utc)),
+     "Mar 02, 2026"),
+], ids=["invoice-due", "invoice-paid", "estimate-sent", "estimate-signed"])
+def test_other_pdf_dates_use_business_local_day(render, expected):
+    text = render()
+    assert expected in text
+    assert "Mar 03, 2026" not in text and "Mar 18, 2026" not in text
+
+
 @known_bug("templates don't escape HTML: typed tags become markup")
 def test_invoice_prints_names_as_plain_text():
     text = pdf_text(generate_invoice_pdf(make_invoice(), "<b>Jane</b> & Co", "1 Main St"))
@@ -165,9 +186,10 @@ def test_invoice_prints_names_as_plain_text():
 
 def test_estimate_shows_recipient_number_and_money():
     text = estimate_text()
+    """Taxed, so a total that prints the subtotal is caught."""
     for expected in ("Jane Doe", "1 Main St", "Estimate #007", "Spring wash",
                      "House Wash Front 2 $125.00 $250.00", "Subtotal $250.00",
-                     "Total $250.00", "Valid 30 days"):
+                     "Akron (6.0%) $15.00", "Total $265.00", "Valid 30 days"):
         assert expected in text, expected
 
 

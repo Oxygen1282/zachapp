@@ -4,6 +4,7 @@ Customer estimate page (public, no login): /public/estimates/{token} — view
 The token in the URL is the only credential.
 """
 
+import asyncio
 from datetime import datetime, timezone
 
 import pytest
@@ -12,16 +13,18 @@ from sqlalchemy import func, select
 from conftest import SAMPLE_ITEMS, pdf_text, reload
 from models.estimate import Estimate
 from models.notification import Notification
-from conftest import assert_not_found, business_year, known_bug  # noqa: F401
+from conftest import assert_not_found, business_year, known_bug, racy_known_bug  # noqa: F401
 
 
 
 # Exactly what the customer page may receive (EstimatePublicRead today).
 PUBLIC_ESTIMATE_FIELDS = {
     "estimate_number", "status", "client_name", "address", "estimate_title", "disclaimer",
-    "date_sent", "signature", "signed_date", "tax_name", "tax_percentage", "email_status",
+    "date_sent", "signature", "signed_date", "tax_name", "tax_percentage",
     "subtotal", "tax_amount", "total", "items",
 }
+# If the customer page gets a change_request field (it is mentioned in a code
+# comment but doesn't exist yet), add it to the set above.
 PUBLIC_ITEM_FIELDS = {"id", "name", "description", "unit_price", "quantity", "line_total"}
 
 
@@ -78,9 +81,20 @@ async def test_public_view_shows_customer_fields_only(client, owner_h, make_clie
     assert len(body["items"]) == 2
     # Allow-list, not a block-list: ANY field not listed here reaching the public
     # page (client email, internal IDs, pdf path, archive flag...) fails the test.
-    assert set(body) == PUBLIC_ESTIMATE_FIELDS
+    # email_status is tolerated here only until it moves to the Owner's schema;
+    # the known-bug test below covers it.
+    assert set(body) - {"email_status"} == PUBLIC_ESTIMATE_FIELDS
     for item in body["items"]:
         assert set(item) == PUBLIC_ITEM_FIELDS
+
+
+@known_bug("the public estimate schema includes the Owner-only email_status field")
+async def test_public_view_hides_owner_email_status(client, owner_h, make_client):
+    """email_status (did the Owner's email send?) is for the Owner and is always
+    empty on the customer page, so the customer page shouldn't have it."""
+    e = await sent_estimate(client, owner_h, make_client)
+    body = (await client.get(f"/public/estimates/{e['public_token']}")).json()
+    assert "email_status" not in body
 
 
 async def test_first_view_stamps_and_notifies_once(client, db, owner_h, make_client):
@@ -320,3 +334,27 @@ async def test_public_pdf_missing_file_is_404(client, db, owner_h, make_client):
 async def test_public_pdf_unknown_token(client):
     r = await client.get("/public/estimates/nope/pdf")
     assert_not_found(r)
+
+
+# ---------------------------------------------------------------------------
+# Two requests at once (racy_known_bug: they don't always collide)
+# ---------------------------------------------------------------------------
+
+@racy_known_bug("a double-clicked Approve notifies the Owner twice")
+async def test_double_clicked_approve_notifies_once(client, db, owner_h, make_client):
+    e = await sent_estimate(client, owner_h, make_client)
+    results = await asyncio.gather(*[
+        client.post(f"/public/estimates/{e['public_token']}/approve", json={"signature": "Jane"})
+        for _ in range(2)])
+    assert 200 in [r.status_code for r in results]
+    assert all(r.status_code < 500 for r in results)
+    assert len(await notifications(db)) == 1
+
+
+@racy_known_bug("simultaneous first views each notify the Owner")
+async def test_three_first_views_at_once_notify_once(client, db, owner_h, make_client):
+    e = await sent_estimate(client, owner_h, make_client)
+    results = await asyncio.gather(*[client.get(f"/public/estimates/{e['public_token']}")
+                                     for _ in range(3)])
+    assert [r.status_code for r in results] == [200, 200, 200]
+    assert len(await notifications(db)) == 1

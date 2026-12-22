@@ -8,10 +8,11 @@ from datetime import datetime, timezone
 
 import pytest
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import CompileError
 
 from conftest import APP_DIR, MAINTENANCE_URL_SYNC, TEST_DATABASE_URL
 from db.database import Base
-from conftest import assert_not_found, business_year, known_bug  # noqa: F401
+from conftest import assert_not_found, business_year, known_bug, racy_known_bug  # noqa: F401
 
 
 # ---------------------------------------------------------------------------
@@ -143,11 +144,32 @@ def _seed_every_table(sync_url):
     eng.dispose()
 
 
+# The revision the data check steps back to. Everything after it is re-run on
+# a full database. It is fixed (not "-1") so that adding two migrations at
+# once still tests both. Move it forward now and then, never past the newest
+# migration that has already been deployed.
+DATA_CHECK_BASE_REVISION = "bd3d7d9f39dc"
+
+
+def _row_counts(sync_url):
+    """Row count of every table that exists right now (alembic's own excluded)."""
+    eng = create_engine(sync_url)
+    with eng.connect() as conn:
+        tables = conn.execute(text(
+            "SELECT table_name FROM information_schema.tables "
+            "WHERE table_schema = 'public' AND table_name <> 'alembic_version'")).scalars().all()
+        counts = {t: conn.execute(text(f'SELECT count(*) FROM "{t}"')).scalar_one() for t in tables}
+    eng.dispose()
+    return counts
+
+
 def test_latest_migration_runs_on_a_populated_database(test_database, monkeypatch):
     """Migrations normally only run on the empty test database. A new required
     column with no default would pass there and fail on the real, full one.
-    So: fill every table, step back over the newest migration, and apply it
-    again with the data in place."""
+    So: fill every table, step back to DATA_CHECK_BASE_REVISION, note how many
+    rows each table holds, apply the newer migrations again with the data in
+    place, and check no table lost rows. Tables created by the newer
+    migrations don't exist at the base, so they are allowed to come back empty."""
     import main  # noqa: F401  (registers every model)
     from alembic import command
 
@@ -160,21 +182,22 @@ def test_latest_migration_runs_on_a_populated_database(test_database, monkeypatc
     try:
         command.upgrade(cfg, "head")
         _seed_every_table(sync_url)
-        command.downgrade(cfg, "-1")
+        command.downgrade(cfg, DATA_CHECK_BASE_REVISION)
+        before = _row_counts(sync_url)
+        assert before and all(n >= 1 for n in before.values()), \
+            f"the seed should fill every table that exists at the base: {before}"
         command.upgrade(cfg, "head")
-        eng = create_engine(sync_url)
-        with eng.connect() as conn:
-            for table in Base.metadata.sorted_tables:
-                n = conn.execute(text(f'SELECT count(*) FROM "{table.name}"')).scalar_one()
-                assert n >= 1, f"{table.name} lost its rows"
-        eng.dispose()
+        after = _row_counts(sync_url)
+        for table, n in before.items():
+            assert after.get(table) == n, f"{table} had {n} rows, now {after.get(table)}"
     finally:
         with maint.connect() as conn:
             conn.execute(text(f'DROP DATABASE IF EXISTS "{scratch}" WITH (FORCE)'))
         maint.dispose()
 
 
-@known_bug("migrations 0a79b5e7a5f4 and b2571d601275 drop an unnamed constraint in downgrade")
+@known_bug("migrations 0a79b5e7a5f4 and b2571d601275 drop an unnamed constraint in downgrade",
+           raises=CompileError)
 def test_migrations_downgrade_and_upgrade_cleanly(test_database, monkeypatch):
     """Every migration's downgrade works, and the chain can be rebuilt from zero.
     Known bug (see the known_bug mark): 0a79b5e7a5f4 and b2571d601275 call

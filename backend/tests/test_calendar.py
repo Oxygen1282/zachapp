@@ -7,7 +7,7 @@ import pytest
 
 from conftest import reload
 from models.scheduled_job import ScheduledJob
-from conftest import assert_not_found, business_year, known_bug  # noqa: F401
+from conftest import assert_not_found, business_year, known_bug, racy_known_bug  # noqa: F401
 
 
 def event_payload(**overrides):

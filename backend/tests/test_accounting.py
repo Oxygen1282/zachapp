@@ -8,7 +8,7 @@ import pytest
 from conftest import DEFAULT_PASSWORD, reload
 from models.job_finances import JobFinances
 from models.user import User
-from conftest import assert_not_found, business_year, known_bug  # noqa: F401
+from conftest import assert_not_found, business_year, known_bug, racy_known_bug  # noqa: F401
 
 
 def fin_payload(job, **overrides):

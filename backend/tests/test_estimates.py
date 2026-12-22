@@ -5,6 +5,7 @@ and tax, catalog auto-add, list/get, edit rules, password-gated delete, send
 link-to-job, and the job-status lifecycle driven by estimates.
 """
 
+import asyncio
 import os
 import secrets
 from datetime import datetime, timezone
@@ -12,13 +13,13 @@ from datetime import datetime, timezone
 import pytest
 from sqlalchemy import func, select
 
-from conftest import DEFAULT_PASSWORD, SAMPLE_ITEMS, frozen_datetime, reload
+from conftest import DEFAULT_PASSWORD, SAMPLE_ITEMS, auth_header, clock_at, pdf_text, reload
 from models.estimate import Estimate
 from models.estimate_item import EstimateItem
 from models.item import Item
 from models.job import Job
 from models.tax_location import TaxLocation
-from conftest import assert_not_found, business_year, known_bug  # noqa: F401
+from conftest import assert_not_found, business_year, known_bug, racy_known_bug  # noqa: F401
 
 
 
@@ -83,6 +84,10 @@ async def test_create_estimate_for_job(client, db, owner_h, make_client, make_jo
     assert body["disclaimer"] == "Valid 30 days"
     assert [(i["name"], i["quantity"], i["line_total"]) for i in body["items"]] == \
            [("House Wash", 2, 200.0), ("Gutter Clean", 1, 50.0)]
+    saved = (await client.get(f"/estimates/{body['id']}", headers=owner_h)).json()
+    assert saved["disclaimer"] == "Valid 30 days"
+    assert [(i["name"], i["description"]) for i in saved["items"]] == \
+           [("House Wash", "Full exterior"), ("Gutter Clean", None)]
 
 
 async def test_create_estimate_from_client_address(client, owner_h, make_client):
@@ -483,14 +488,14 @@ async def test_deleted_estimate_number_is_never_reused(client, owner_h, make_cli
 
 
 @known_bug("the number's year is taken in UTC, not business local time")
-async def test_number_year_uses_business_local_time(client, owner_h, make_client, monkeypatch):
+async def test_number_year_uses_business_local_time(client, owner, make_client):
     """9 p.m. on Dec 31 in Akron (Eastern) is already Jan 1 in UTC. The
     estimate still belongs to the old year."""
-    monkeypatch.setattr("services.estimate_service.datetime",
-                        frozen_datetime(datetime(2027, 1, 1, 2, 0, tzinfo=timezone.utc)))
     c = await make_client()
-    e = await create_est(client, owner_h, c)
-    assert (await send_est(client, owner_h, e["id"]))["estimate_number"] == "2026001"
+    with clock_at(datetime(2027, 1, 1, 2, 0, tzinfo=timezone.utc)):
+        h = auth_header(owner)
+        e = await create_est(client, h, c)
+        assert (await send_est(client, h, e["id"]))["estimate_number"] == "2026001"
 
 
 async def test_send_numbering_ignores_previous_years(client, db, owner_h, make_client):
@@ -984,3 +989,64 @@ async def test_customer_approval_moves_estimate_to_top_of_list(client, owner_h, 
     assert r.status_code == 200, r.text
     ids = [e["id"] for e in (await client.get("/estimates/", headers=owner_h)).json()]
     assert ids == [a["id"], b["id"]]
+
+
+async def test_sending_estimate_moves_it_to_top_of_list(client, owner_h, make_client):
+    c = await make_client()
+    a = await create_est(client, owner_h, c)
+    b = await create_est(client, owner_h, c)
+    await send_est(client, owner_h, a["id"])
+    ids = [e["id"] for e in (await client.get("/estimates/", headers=owner_h)).json()]
+    assert ids == [a["id"], b["id"]]
+
+
+async def test_change_request_moves_estimate_to_top_of_list(client, owner_h, make_client):
+    c = await make_client()
+    a = await create_est(client, owner_h, c)
+    b = await create_est(client, owner_h, c)
+    await send_est(client, owner_h, a["id"])
+    await send_est(client, owner_h, b["id"])
+    r = await client.post(f"/public/estimates/{a['public_token']}/request-changes",
+                          json={"change_request": "Add the deck"})
+    assert r.status_code == 200, r.text
+    ids = [e["id"] for e in (await client.get("/estimates/", headers=owner_h)).json()]
+    assert ids == [a["id"], b["id"]]
+
+
+@known_bug("totals aren't rounded to cents")
+@pytest.mark.real_pdf
+async def test_estimate_money_is_rounded_to_cents(client, db, owner_h, make_client, make_tax):
+    """$54.00 at 6.75% = $3.645 tax: stored and printed as $3.65 / $57.65, like
+    invoices. Fixing only invoices must not pass."""
+    c = await make_client()
+    t = await make_tax(name="Akron", percentage=6.75)
+    e = await create_est(client, owner_h, c, tax_location_id=t.id,
+                         items=[{"name": "Driveway", "unit_price": 54.0, "quantity": 1}])
+    await send_est(client, owner_h, e["id"])
+    row = await reload(db, Estimate, e["id"])
+    assert row.tax_amount == 3.65
+    assert row.total == 57.65
+    assert "Total $57.65" in pdf_text(row.pdf_path)
+
+
+@racy_known_bug("concurrent sends race on the next number (unique violation -> 500)")
+async def test_three_estimates_sent_at_once_all_get_numbers(client, owner_h, make_client):
+    c = await make_client()
+    ests = [await create_est(client, owner_h, c) for _ in range(3)]
+    results = await asyncio.gather(*[client.post(f"/estimates/{e['id']}/send", headers=owner_h)
+                                     for e in ests])
+    assert [r.status_code for r in results] == [200, 200, 200]
+    y = business_year()
+    assert sorted(r.json()["estimate_number"] for r in results) == \
+        [f"{y}001", f"{y}002", f"{y}003"]
+
+
+@racy_known_bug("sending the same estimate twice at once emails the customer twice")
+async def test_same_estimate_sent_twice_at_once_emails_once(client, owner_h, make_client,
+                                                            fake_email):
+    c = await make_client()
+    e = await create_est(client, owner_h, c)
+    results = await asyncio.gather(*[client.post(f"/estimates/{e['id']}/send", headers=owner_h)
+                                     for _ in range(2)])
+    assert sorted(r.status_code for r in results) == [200, 400]
+    assert len(fake_email.sent) == 1

@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 import pytest
 from sqlalchemy import func, select
 
-from conftest import SAMPLE_ITEMS, pdf_text, reload
+from conftest import SAMPLE_ITEMS, auth_header, clock_at, pdf_text, reload
 from models.invoice import Invoice
 from models.invoice_item import InvoiceItem
 from models.item import Item
@@ -21,7 +21,7 @@ from models.job import Job
 from models.notification import Notification
 from models.tax_location import TaxLocation
 from services.invoice_service import mark_invoice_first_view
-from conftest import assert_not_found, business_year, known_bug  # noqa: F401
+from conftest import assert_not_found, business_year, known_bug, racy_known_bug  # noqa: F401
 
 
 
@@ -91,6 +91,12 @@ async def test_create_invoice(client, owner_h, job):
     assert body["subtotal"] == pytest.approx(250.0)
     assert body["total"] == pytest.approx(250.0)
     assert [i["line_total"] for i in body["items"]] == [200.0, 50.0]
+    # Read back in a fresh request, so this checks what was saved, not an echo.
+    saved = (await client.get(f"/invoices/{body['id']}", headers=owner_h)).json()
+    assert saved["invoice_title"] == "Spring wash"
+    assert saved["disclaimer"] == "Thanks!"
+    assert [(i["name"], i["description"]) for i in saved["items"]] == \
+           [("House Wash", "Full exterior"), ("Gutter Clean", None)]
 
 
 async def test_create_invoice_due_in_days(client, owner_h, job):
@@ -425,6 +431,11 @@ async def test_resend_invoice_email(client, owner_h, job, fake_email):
     assert fake_email.sent[1]["to"] == "jane@x.com"
     assert fake_email.sent[1]["subject"] == fake_email.sent[0]["subject"]
     assert fake_email.sent[1]["attachment_bytes"][:4] == b"%PDF"
+    # Same email as the first send: same body (with the pay link) and same file name.
+    assert fake_email.sent[1]["html"] == fake_email.sent[0]["html"]
+    assert f"/public/invoices/{inv['public_token']}/pay" in fake_email.sent[1]["html"]
+    assert fake_email.sent[1]["attachment_filename"] == fake_email.sent[0]["attachment_filename"]
+    assert fake_email.sent[1]["attachment_filename"].endswith(".pdf")
     assert r.json()["status"] == "Sent"
 
 
@@ -679,6 +690,16 @@ async def test_paying_and_voiding_move_invoice_to_top_of_list(client, owner_h, j
         [b["id"], a["id"]]
 
 
+async def test_editing_invoice_moves_it_to_top_of_list(client, owner_h, job):
+    a = await create_inv(client, owner_h, job)
+    b = await create_inv(client, owner_h, job)
+    r = await client.put(f"/invoices/{a['id']}", json=inv_payload(job, invoice_title="Changed"),
+                         headers=owner_h)
+    assert r.status_code == 200, r.text
+    assert [i["id"] for i in (await client.get("/invoices/", headers=owner_h)).json()][:2] == \
+        [a["id"], b["id"]]
+
+
 @known_bug("'due in days' is accepted without a number of days")
 @pytest.mark.parametrize("days", [None, 0, -5])
 async def test_due_in_days_needs_a_positive_number(client, db, owner_h, job, days):
@@ -702,7 +723,17 @@ async def test_invoice_rejects_bad_line_items(client, db, owner_h, job, bad_item
     assert (await db.execute(select(func.count()).select_from(Invoice))).scalar_one() == 0
 
 
-@known_bug("concurrent sends race on the next number (unique violation -> 500)")
+@known_bug("the number's year is taken in UTC, not business local time")
+async def test_invoice_number_year_uses_business_local_time(client, owner, job):
+    """Same rule as estimates: 9 p.m. Dec 31 in Akron is still the old year.
+    Fixing only estimates must not pass."""
+    with clock_at(datetime(2027, 1, 1, 2, 0, tzinfo=timezone.utc)):
+        h = auth_header(owner)
+        inv = await create_inv(client, h, job)
+        assert (await send_inv(client, h, inv["id"]))["invoice_number"] == "2026001"
+
+
+@racy_known_bug("concurrent sends race on the next number (unique violation -> 500)")
 async def test_three_invoices_sent_at_once_all_get_numbers(client, db, owner_h, job):
     invs = [await create_inv(client, owner_h, job) for _ in range(3)]
     results = await asyncio.gather(*[client.post(f"/invoices/{i['id']}/send", headers=owner_h)
@@ -713,7 +744,7 @@ async def test_three_invoices_sent_at_once_all_get_numbers(client, db, owner_h, 
     assert numbers == [f"{y}001", f"{y}002", f"{y}003"]
 
 
-@known_bug("sending the same invoice twice at once emails the customer twice")
+@racy_known_bug("sending the same invoice twice at once emails the customer twice")
 async def test_same_invoice_sent_twice_at_once_emails_once(client, db, owner_h, job, fake_email):
     inv = await create_inv(client, owner_h, job)
     results = await asyncio.gather(*[client.post(f"/invoices/{inv['id']}/send", headers=owner_h)

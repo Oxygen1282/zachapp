@@ -15,12 +15,14 @@ from models.client import Client
 from models.client_address import ClientAddress
 from models.estimate import Estimate
 from models.job import Job
-from conftest import assert_not_found, business_year, known_bug  # noqa: F401
+from conftest import assert_not_found, business_year, known_bug, racy_known_bug  # noqa: F401
 
 ADDR_1 = {"street": "1 Main St", "street_line2": "Apt 2", "city": "Boise",
           "state": "ID", "zip": "83702"}
 ADDR_2 = {"street": "9 Oak Ave", "street_line2": None, "city": "Meridian",
           "state": "ID", "zip": "83642"}
+ADDR_3 = {"street": "4 Pine Rd", "street_line2": "Suite 100", "city": "Nampa",
+          "state": "ID", "zip": "83651"}
 
 
 def client_payload(**overrides):
@@ -138,18 +140,21 @@ async def test_update_client_fields_and_replace_addresses(client, db, manager_h,
 
     r = await client.put(f"/clients/{c.id}",
                          json=client_payload(name="New Name", phone=None, email="new@x.com",
-                                             addresses=[ADDR_2]),
+                                             addresses=[ADDR_2, ADDR_3]),
                          headers=manager_h)
     assert r.status_code == 200
     body = r.json()
     assert body["name"] == "New Name"
     assert body["phone"] is None
     assert body["email"] == "new@x.com"
-    assert addr_set(body["addresses"]) == addr_set([ADDR_2])
+    # ADDR_3 has a line 2, so an edit that drops line 2 shows up here.
+    assert addr_set(body["addresses"]) == addr_set([ADDR_2, ADDR_3])
+    saved = (await client.get(f"/clients/{c.id}", headers=manager_h)).json()
+    assert addr_set(saved["addresses"]) == addr_set([ADDR_2, ADDR_3])
 
     # The old address row is gone from the database, not just unlinked.
     assert await reload(db, ClientAddress, old_addr_id) is None
-    assert await address_count(db, c.id) == 1
+    assert await address_count(db, c.id) == 2
     assert (await reload(db, Client, c.id)).last_modified > old_modified
 
 
@@ -244,3 +249,23 @@ async def test_update_client_blank_name_rejected(client, db, manager_h, make_cli
 async def test_delete_client_not_found(client, manager_h):
     r = await client.delete("/clients/9999", headers=manager_h)
     assert_not_found(r)
+
+
+BLANK_ADDR = {"street": "", "street_line2": "", "city": "", "state": "", "zip": ""}
+
+
+@known_bug("a client address with every field blank is accepted")
+async def test_create_client_all_blank_address_rejected(client, db, manager_h):
+    r = await client.post("/clients/", json=client_payload(addresses=[BLANK_ADDR]),
+                          headers=manager_h)
+    assert r.status_code in (400, 422)
+    assert (await db.execute(select(func.count()).select_from(ClientAddress))).scalar_one() == 0
+
+
+@known_bug("a client address with every field blank is accepted")
+async def test_update_client_all_blank_address_rejected(client, db, manager_h, make_client):
+    c = await make_client()
+    r = await client.put(f"/clients/{c.id}", json=client_payload(addresses=[BLANK_ADDR]),
+                         headers=manager_h)
+    assert r.status_code in (400, 422)
+    assert await address_count(db, c.id) == 1

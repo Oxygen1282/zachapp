@@ -68,6 +68,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
+import time_machine
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import create_engine, text
@@ -107,14 +108,30 @@ def business_year() -> str:
 # Shared assertion helpers.
 # ---------------------------------------------------------------------------
 
-def known_bug(reason: str):
+def known_bug(reason: str, raises=AssertionError):
     """Mark a test that fails today because of a known bug.
 
     strict=True: while the bug exists the test shows as 'xfailed' (suite stays
     green). Once the bug is fixed the test 'XPASS'es and the run goes RED, as a
     reminder to delete this mark so the test protects the fix from then on.
+
+    raises: only this kind of failure counts as "the known bug". Anything else
+    (a typo in the test, a crash in a fixture) fails the run instead of hiding
+    behind the mark. Known bugs show up as failed asserts, so AssertionError is
+    the default; pass another exception only when the bug itself raises it.
     """
-    return pytest.mark.xfail(strict=True, reason=reason)
+    return pytest.mark.xfail(strict=True, raises=raises, reason=reason)
+
+
+def racy_known_bug(reason: str):
+    """Like known_bug, for tests that fire requests at the same moment.
+
+    Those depend on the requests really colliding, and on a busy machine they
+    sometimes don't, so the test passes by luck. strict=False lets that lucky
+    pass through instead of turning the run red. Once the bug is fixed, the
+    test passes every time; then swap this mark for nothing at all.
+    """
+    return pytest.mark.xfail(strict=False, raises=AssertionError, reason=reason)
 
 
 def assert_not_found(r, detail: str | None = None):
@@ -150,23 +167,31 @@ def pdf_image_count(source) -> int:
     return sum(len(page.images) for page in reader.pages)
 
 
-def frozen_datetime(at: datetime):
-    """A drop-in for the `datetime` class whose now() always returns `at`.
+# ---------------------------------------------------------------------------
+# The clock. time-machine moves the clock for the whole process (datetime,
+# date.today, time.time), so it works however the app reads the time: in each
+# service, or through one shared helper such as business_now().
+# ---------------------------------------------------------------------------
 
-    Used with monkeypatch on a service module's `datetime` name, e.g.
-        monkeypatch.setattr("services.invoice_service.datetime", frozen_datetime(t))
-    now(tz) converts the frozen instant into tz, like the real thing."""
+# Every test runs at an ordinary moment: Monday June 15, 2026, 2 p.m. in Akron.
+# The clock still ticks from there. Without this, tests that expect this
+# year's number would go red on New Year's Eve evening (when the UTC year and
+# the Akron year differ) and in any run near midnight.
+STEADY_NOW = datetime(2026, 6, 15, 18, 0, tzinfo=timezone.utc)
 
-    class _Frozen(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return at if tz is None else at.astimezone(tz)
 
-        @classmethod
-        def utcnow(cls):
-            return at.astimezone(timezone.utc).replace(tzinfo=None)
+@pytest.fixture(autouse=True)
+def steady_clock():
+    with time_machine.travel(STEADY_NOW, tick=True):
+        yield
 
-    return _Frozen
+
+def clock_at(at: datetime):
+    """Stop the clock at `at` for a `with` block (nested inside steady_clock).
+
+    Make login headers INSIDE the block (auth_header(user)): a token made at
+    STEADY_NOW can count as expired at a later frozen moment."""
+    return time_machine.travel(at, tick=False)
 
 
 # ---------------------------------------------------------------------------

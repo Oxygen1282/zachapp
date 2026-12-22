@@ -9,7 +9,7 @@ import pytest
 from conftest import reload
 from models.item import Item
 from models.material import Material
-from conftest import assert_not_found, business_year, known_bug  # noqa: F401
+from conftest import assert_not_found, business_year, known_bug, racy_known_bug  # noqa: F401
 
 # ---------------------------------------------------------------------------
 # Items

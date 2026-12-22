@@ -13,7 +13,7 @@ from core.security import decode_access_token, verify_password
 from models.notification_read import NotificationRead
 from models.timesheet import Timesheet
 from models.user import User
-from conftest import assert_not_found, business_year, known_bug  # noqa: F401
+from conftest import assert_not_found, business_year, known_bug, racy_known_bug  # noqa: F401
 
 
 def new_user_payload(**overrides):
@@ -411,3 +411,77 @@ async def test_update_user_blank_name_rejected(client, db, owner_h, employee, na
                          headers=owner_h)
     assert r.status_code in (400, 422)
     assert (await reload(db, User, employee.id)).name == "Eli Employee"
+
+
+async def test_one_of_two_owners_can_change_role(client, db, owner_h, make_user):
+    """The last-Owner rule must not freeze every Owner: with two, one can step down."""
+    second = await make_user("Owner", name="Second Owner", email="owner2@test.com")
+    r = await client.put(f"/users/{second.id}",
+                         json=update_payload(second, permissions="Employee",
+                                             pay_type="Hourly", pay_rate=20.0),
+                         headers=owner_h)
+    assert r.status_code == 200, r.text
+    assert (await reload(db, User, second.id)).permissions == "Employee"
+
+
+@known_bug("employee emails aren't validated")
+@pytest.mark.parametrize("email", ["", "   ", "not-an-email", "jane@"])
+async def test_create_user_bad_email_rejected(client, db, owner_h, email):
+    r = await client.post("/users/", json=new_user_payload(email=email), headers=owner_h)
+    assert r.status_code in (400, 422)
+    count = (await db.execute(select(func.count()).select_from(User)
+                              .where(User.name == "New Hire"))).scalar_one()
+    assert count == 0
+
+
+@known_bug("employee emails aren't validated")
+@pytest.mark.parametrize("email", ["", "not-an-email"])
+async def test_update_user_bad_email_rejected(client, db, owner_h, employee, email):
+    old = employee.email
+    r = await client.put(f"/users/{employee.id}", json=update_payload(employee, email=email),
+                         headers=owner_h)
+    assert r.status_code in (400, 422)
+    assert (await reload(db, User, employee.id)).email == old
+
+
+@known_bug("a password made only of spaces is accepted on create")
+async def test_create_user_spaces_only_password_rejected(client, db, owner_h):
+    r = await client.post("/users/", json=new_user_payload(password="    "), headers=owner_h)
+    assert r.status_code in (400, 422)
+    login = await client.post("/users/login",
+                              json={"email": "newhire@test.com", "password": "    "})
+    assert login.status_code != 200
+
+
+@known_bug("an edit with a spaces-only password sets the password to spaces")
+async def test_update_with_spaces_only_password_keeps_old_one(client, owner_h, employee):
+    """On edit a blank password means "keep the current one"; spaces count as
+    blank, so they must never become the password."""
+    r = await client.put(f"/users/{employee.id}", json=update_payload(employee, password="   "),
+                         headers=owner_h)
+    assert r.status_code in (200, 400, 422)
+    spaces = await client.post("/users/login", json={"email": employee.email, "password": "   "})
+    assert spaces.status_code != 200
+    old = await client.post("/users/login",
+                            json={"email": employee.email, "password": DEFAULT_PASSWORD})
+    assert old.status_code == 200
+
+
+@known_bug("a negative pay rate is accepted")
+async def test_create_user_negative_pay_rate_rejected(client, owner_h):
+    r = await client.post("/users/", json=new_user_payload(pay_rate=-5.0), headers=owner_h)
+    assert r.status_code in (400, 422)
+
+
+@known_bug("a negative pay rate is accepted")
+async def test_update_user_negative_pay_rate_rejected(client, db, owner_h, employee):
+    old = employee.pay_rate
+    r = await client.put(f"/users/{employee.id}", json=update_payload(employee, pay_rate=-5.0),
+                         headers=owner_h)
+    assert r.status_code in (400, 422)
+    assert (await reload(db, User, employee.id)).pay_rate == old
+
+
+async def test_zero_pay_rate_allowed(client, owner_h):
+    r = await client.post("/users/", json=new_user_payload(pay_rate=0.0), headers=owner_h)
+    assert r.status_code == 200, r.text
