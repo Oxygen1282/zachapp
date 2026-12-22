@@ -595,6 +595,8 @@ async def void_invoice(db: AsyncSession, invoice_id: int) -> Invoice:
     await db.commit()
     return await get_invoice_by_id(db, invoice_id)
 
+# UNUSED FOR NOW: nothing in the app calls this yet (it is only covered by tests).
+# Kept for the planned customer invoice page; may be deleted later if that is dropped.
 # Stamp first-view on an invoice and fire the notification — ONCE. Prepared for
 # the future public/customer invoice route; nothing calls it yet. Mirrors the
 # estimate's mark_first_view: only the first open stamps and notifies.

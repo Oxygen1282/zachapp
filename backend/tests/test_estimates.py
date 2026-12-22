@@ -12,14 +12,14 @@ from datetime import datetime, timezone
 import pytest
 from sqlalchemy import func, select
 
-from conftest import DEFAULT_PASSWORD, SAMPLE_ITEMS, reload
+from conftest import DEFAULT_PASSWORD, SAMPLE_ITEMS, frozen_datetime, reload
 from models.estimate import Estimate
 from models.estimate_item import EstimateItem
 from models.item import Item
 from models.job import Job
 from models.tax_location import TaxLocation
+from conftest import assert_not_found, business_year, known_bug  # noqa: F401
 
-YEAR = str(datetime.now(timezone.utc).year)
 
 
 # ---------------------------------------------------------------------------
@@ -162,14 +162,14 @@ async def test_create_estimate_needs_job_or_address(client, owner_h, make_client
 async def test_create_estimate_client_not_found(client, owner_h, make_client):
     c = await make_client()
     r = await client.post("/estimates/", json=est_payload(c, client_id=9999), headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
     assert r.json()["detail"] == "Client does not exist"
 
 
 async def test_create_estimate_job_not_found(client, owner_h, make_client):
     c = await make_client()
     r = await client.post("/estimates/", json=est_payload(c, job_id=9999), headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 async def test_create_estimate_with_another_clients_address(client, db, owner_h, make_client):
@@ -222,15 +222,17 @@ async def test_list_estimates_most_recently_modified_first(client, owner_h, make
 
 async def test_get_estimate(client, owner_h, make_client):
     c = await make_client()
+    await create_est(client, owner_h, c, estimate_title="Other")
     e = await create_est(client, owner_h, c)
     r = await client.get(f"/estimates/{e['id']}", headers=owner_h)
     assert r.status_code == 200
     assert r.json()["id"] == e["id"]
+    assert r.json()["estimate_title"] == "Spring wash"
 
 
 async def test_get_estimate_not_found(client, owner_h):
     r = await client.get("/estimates/9999", headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 # ---------------------------------------------------------------------------
@@ -240,13 +242,16 @@ async def test_get_estimate_not_found(client, owner_h):
 async def test_update_draft_replaces_items_and_recomputes(client, db, owner_h, make_client,
                                                           make_tax):
     c = await make_client()
+    c2 = await make_client(name="Bob Buyer", email="bob@x.com",
+                           addresses=[dict(street="7 Elm St", city="Nampa", state="ID",
+                                           zip="83651")])
     t = await make_tax(percentage=10.0)
     e = await create_est(client, owner_h, c)
     old_item_ids = [i["id"] for i in e["items"]]
     old_modified = (await reload(db, Estimate, e["id"])).last_modified
 
     r = await client.put(f"/estimates/{e['id']}",
-                         json=est_payload(c, estimate_title="Revised", disclaimer=None,
+                         json=est_payload(c2, estimate_title="Revised", disclaimer=None,
                                           tax_location_id=t.id,
                                           items=[{"name": "Deck Seal", "description": "x",
                                                   "unit_price": 300.0, "quantity": 1}]),
@@ -262,7 +267,12 @@ async def test_update_draft_replaces_items_and_recomputes(client, db, owner_h, m
 
     for item_id in old_item_ids:
         assert await reload(db, EstimateItem, item_id) is None
-    assert (await reload(db, Estimate, e["id"])).last_modified > old_modified
+    row = await reload(db, Estimate, e["id"])
+    assert row.last_modified > old_modified
+    assert row.client_id == c2.id
+    assert row.address == "7 Elm St, Nampa, ID 83651"
+    assert row.tax_location_id == t.id
+    assert body["items"][0]["description"] == "x"
     assert (await db.execute(select(Item).where(Item.name == "Deck Seal"))).scalar_one()
 
 
@@ -307,11 +317,12 @@ async def test_update_job_type_cascades_to_job_and_sibling_estimates(
 async def test_update_estimate_not_found(client, owner_h, make_client):
     c = await make_client()
     r = await client.put("/estimates/9999", json=est_payload(c), headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
+@known_bug("autoflush hits the foreign key before the tax check (500)")
 async def test_update_estimate_tax_location_not_found(client, owner_h, make_client):
-    """EXPECTED TO FAIL until fixed: the bad id is put on the estimate before it is
+    """Known bug (see the known_bug mark): the bad id is put on the estimate before it is
     checked, the next query autoflushes it, and Postgres' foreign key gives a 500."""
     c = await make_client()
     e = await create_est(client, owner_h, c)
@@ -326,19 +337,20 @@ async def test_update_estimate_to_missing_client_gives_404(client, owner_h, make
     e = await create_est(client, owner_h, c)
     r = await client.put(f"/estimates/{e['id']}",
                          json=est_payload(c, client_id=9999), headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
+@known_bug("client not checked when a job is set (500)")
 async def test_update_job_estimate_to_missing_client_gives_404(client, owner_h, make_client,
                                                                make_job):
-    """EXPECTED TO FAIL until fixed: with a job, the client id is never checked and
+    """Known bug (see the known_bug mark): with a job, the client id is never checked and
     the foreign key error surfaces as a 500."""
     c = await make_client()
     j = await make_job(client=c)
     e = await create_est(client, owner_h, c, j)
     r = await client.put(f"/estimates/{e['id']}",
                          json=est_payload(c, j, client_id=9999), headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 # ---------------------------------------------------------------------------
@@ -378,8 +390,9 @@ async def test_delete_sent_estimate_wrong_password(client, db, owner_h, make_cli
     assert await reload(db, Estimate, e["id"]) is not None
 
 
+@known_bug("a missing password is passed to bcrypt (500)")
 async def test_delete_sent_estimate_without_password_gives_403(client, db, owner_h, make_client):
-    """EXPECTED TO FAIL until fixed: currently bcrypt gets None and crashes (500)."""
+    """Known bug (see the known_bug mark): currently bcrypt gets None and crashes (500)."""
     c = await make_client()
     e = await create_est(client, owner_h, c)
     await set_status(db, e["id"], "Awaiting Response")
@@ -390,57 +403,105 @@ async def test_delete_sent_estimate_without_password_gives_403(client, db, owner
 
 async def test_delete_estimate_not_found(client, owner_h):
     r = await client.post("/estimates/9999/delete", json={}, headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 # ---------------------------------------------------------------------------
 # Send
 # ---------------------------------------------------------------------------
 
-async def test_send_estimate(client, db, owner_h, make_client, make_tax, fake_email):
+async def _sent_estimate(client, owner_h, make_client, make_tax):
     c = await make_client(name="Jane Doe", email="jane@x.com")
     t = await make_tax(name="Boise City", percentage=6.0)
     e = await create_est(client, owner_h, c, tax_location_id=t.id)
-    before = datetime.now(timezone.utc)
+    return e, await send_est(client, owner_h, e["id"])
 
-    body = await send_est(client, owner_h, e["id"])
+
+async def test_send_estimate_status_number_and_date(client, db, owner_h, make_client, make_tax):
+    before = datetime.now(timezone.utc)
+    e, body = await _sent_estimate(client, owner_h, make_client, make_tax)
     assert body["status"] == "Awaiting Response"
-    assert body["estimate_number"] == f"{YEAR}001"
+    assert body["estimate_number"] == f"{business_year()}001"
     assert datetime.fromisoformat(body["date_sent"]) >= before.replace(microsecond=0)
+    row = await reload(db, Estimate, e["id"])
+    assert (row.status, row.estimate_number) == ("Awaiting Response", f"{business_year()}001")
+    assert row.first_viewed_at is None
+
+
+async def test_send_estimate_freezes_tax(client, db, owner_h, make_client, make_tax):
+    e, body = await _sent_estimate(client, owner_h, make_client, make_tax)
     assert body["tax_name"] == "Boise City"
     assert body["tax_percentage"] == 6.0
+    assert body["tax_amount"] == pytest.approx(15.0)
     assert body["total"] == pytest.approx(265.0)
-
     row = await reload(db, Estimate, e["id"])
-    assert row.first_viewed_at is None
+    assert (row.tax_name, row.tax_percentage) == ("Boise City", 6.0)
+
+
+async def test_send_estimate_writes_pdf(client, db, owner_h, make_client, make_tax):
+    e, _ = await _sent_estimate(client, owner_h, make_client, make_tax)
+    row = await reload(db, Estimate, e["id"])
     assert row.pdf_path and os.path.exists(row.pdf_path)
     with open(row.pdf_path, "rb") as f:
         assert f.read(4) == b"%PDF"
 
+
+async def test_send_estimate_emails_customer(client, owner_h, make_client, make_tax, fake_email):
+    e, _ = await _sent_estimate(client, owner_h, make_client, make_tax)
     assert len(fake_email.sent) == 1
     mail = fake_email.sent[0]
     assert mail["to"] == "jane@x.com"
     assert mail["subject"] == "Your estimate from Rad Power Washing (Est #001)"
-    assert e["public_token"] in mail["html"]
+    assert f'href="http://frontend.test/estimate/{e["public_token"]}"' in mail["html"]
 
 
 async def test_send_numbers_estimates_in_sequence(client, owner_h, make_client):
     c = await make_client()
     a = await create_est(client, owner_h, c)
     b = await create_est(client, owner_h, c)
-    assert (await send_est(client, owner_h, a["id"]))["estimate_number"] == f"{YEAR}001"
-    assert (await send_est(client, owner_h, b["id"]))["estimate_number"] == f"{YEAR}002"
+    d = await create_est(client, owner_h, c)
+    y = business_year()
+    assert (await send_est(client, owner_h, a["id"]))["estimate_number"] == f"{y}001"
+    assert (await send_est(client, owner_h, b["id"]))["estimate_number"] == f"{y}002"
+    assert (await send_est(client, owner_h, d["id"]))["estimate_number"] == f"{y}003"
+
+
+@known_bug("the next number is max+1 of the remaining rows, so a deleted number is reused")
+async def test_deleted_estimate_number_is_never_reused(client, owner_h, make_client):
+    c = await make_client()
+    a = await create_est(client, owner_h, c)
+    b = await create_est(client, owner_h, c)
+    y = business_year()
+    await send_est(client, owner_h, a["id"])
+    second = await send_est(client, owner_h, b["id"])
+    assert second["estimate_number"] == f"{y}002"
+    r = await client.post(f"/estimates/{b['id']}/delete", json={"password": DEFAULT_PASSWORD},
+                          headers=owner_h)
+    assert r.status_code == 200
+    d = await create_est(client, owner_h, c)
+    assert (await send_est(client, owner_h, d["id"]))["estimate_number"] == f"{y}003"
+
+
+@known_bug("the number's year is taken in UTC, not business local time")
+async def test_number_year_uses_business_local_time(client, owner_h, make_client, monkeypatch):
+    """9 p.m. on Dec 31 in Akron (Eastern) is already Jan 1 in UTC. The
+    estimate still belongs to the old year."""
+    monkeypatch.setattr("services.estimate_service.datetime",
+                        frozen_datetime(datetime(2027, 1, 1, 2, 0, tzinfo=timezone.utc)))
+    c = await make_client()
+    e = await create_est(client, owner_h, c)
+    assert (await send_est(client, owner_h, e["id"]))["estimate_number"] == "2026001"
 
 
 async def test_send_numbering_ignores_previous_years(client, db, owner_h, make_client):
     c = await make_client()
     old = Estimate(client_id=c.id, address="x", job_type="Rad Power Washing",
                    public_token=secrets.token_urlsafe(16),
-                   estimate_number=f"{int(YEAR) - 1}057", status="Approved")
+                   estimate_number=f"{int(business_year()) - 1}057", status="Approved")
     db.add(old)
     await db.commit()
     e = await create_est(client, owner_h, c)
-    assert (await send_est(client, owner_h, e["id"]))["estimate_number"] == f"{YEAR}001"
+    assert (await send_est(client, owner_h, e["id"]))["estimate_number"] == f"{business_year()}001"
 
 
 async def test_send_uses_live_tax_rate_at_send_time(client, db, owner_h, make_client, make_tax):
@@ -495,10 +556,11 @@ async def test_send_with_email_failure_still_sends(client, db, owner_h, make_cli
     assert len(fake_email.sent) == 1
 
 
+@known_bug("EstimateRead drops email_status")
 @pytest.mark.parametrize("succeed, expected", [(True, "sent"), (False, "failed")])
 async def test_send_reports_email_status(client, owner_h, make_client, fake_email,
                                          succeed, expected):
-    """EXPECTED TO FAIL until fixed: email_status is computed but missing from
+    """Known bug (see the known_bug mark): email_status is computed but missing from
     the owner's EstimateRead response (it's only on the public schema)."""
     fake_email.succeed = succeed
     c = await make_client()
@@ -507,10 +569,11 @@ async def test_send_reports_email_status(client, owner_h, make_client, fake_emai
     assert body.get("email_status") == expected
 
 
+@known_bug("EstimateRead drops email_status")
 @pytest.mark.parametrize("succeed, expected", [(True, "sent"), (False, "failed")])
 async def test_resend_reports_email_status(client, owner_h, make_client, fake_email,
                                            succeed, expected):
-    """EXPECTED TO FAIL until fixed: same as above, for resend."""
+    """Known bug (see the known_bug mark): same as above, for resend."""
     c = await make_client()
     e = await create_est(client, owner_h, c)
     await send_est(client, owner_h, e["id"])
@@ -553,7 +616,7 @@ async def test_send_wrong_status_rejected(client, db, owner_h, make_client, stat
 
 async def test_send_estimate_not_found(client, owner_h):
     r = await client.post("/estimates/9999/send", headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 # ---------------------------------------------------------------------------
@@ -567,9 +630,13 @@ async def test_resend_email(client, owner_h, make_client, fake_email):
     r = await client.post(f"/estimates/{e['id']}/resend-email", headers=owner_h)
     assert r.status_code == 200
     assert r.json()["estimate_number"] == sent["estimate_number"]
+    assert r.json()["status"] == sent["status"] == "Awaiting Response"
+    assert r.json()["date_sent"] == sent["date_sent"]
+    assert r.json()["total"] == sent["total"]
     assert len(fake_email.sent) == 2
     assert fake_email.sent[1]["to"] == "jane@x.com"
     assert fake_email.sent[1]["subject"] == fake_email.sent[0]["subject"]
+    assert f'href="http://frontend.test/estimate/{e["public_token"]}"' in fake_email.sent[1]["html"]
 
 
 async def test_resend_email_goes_to_updated_client_address(client, db, owner_h, make_client,
@@ -604,7 +671,7 @@ async def test_resend_client_without_email_rejected(client, db, owner_h, make_cl
 
 async def test_resend_estimate_not_found(client, owner_h):
     r = await client.post("/estimates/9999/resend-email", headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 # ---------------------------------------------------------------------------
@@ -623,7 +690,7 @@ async def test_toggle_archive_both_ways(client, db, owner_h, make_client):
 
 async def test_toggle_archive_not_found(client, owner_h):
     r = await client.post("/estimates/9999/toggle-archive", headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 # ---------------------------------------------------------------------------
@@ -645,7 +712,7 @@ async def test_pdf_for_draft_is_404(client, owner_h, make_client):
     c = await make_client()
     e = await create_est(client, owner_h, c)
     r = await client.get(f"/estimates/{e['id']}/pdf", headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 async def test_pdf_missing_on_disk_is_404(client, db, owner_h, make_client):
@@ -654,12 +721,12 @@ async def test_pdf_missing_on_disk_is_404(client, db, owner_h, make_client):
     await send_est(client, owner_h, e["id"])
     os.remove((await reload(db, Estimate, e["id"])).pdf_path)
     r = await client.get(f"/estimates/{e['id']}/pdf", headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 async def test_pdf_estimate_not_found(client, owner_h):
     r = await client.get("/estimates/9999/pdf", headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 # ---------------------------------------------------------------------------
@@ -693,20 +760,22 @@ async def test_link_estimate_not_found(client, owner_h, make_job):
     j = await make_job()
     r = await client.post("/estimates/9999/link-job",
                           json={"job_id": j.id, "address": "x"}, headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
+@known_bug("link-job never checks the job exists (500)")
 async def test_link_to_missing_job_gives_404(client, db, owner_h, make_client):
-    """EXPECTED TO FAIL until fixed: currently a database error (500)."""
+    """Known bug (see the known_bug mark): currently a database error (500)."""
     c = await make_client()
     e = await create_est(client, owner_h, c)
     r = await client.post(f"/estimates/{e['id']}/link-job",
                           json={"job_id": 9999, "address": "x"}, headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
+@known_bug("link-job never checks the job's client")
 async def test_link_to_other_clients_job_gives_400(client, db, owner_h, make_client, make_job):
-    """EXPECTED TO FAIL until fixed: linking across clients is currently allowed."""
+    """Known bug (see the known_bug mark): linking across clients is currently allowed."""
     mine = await make_client(name="Mine")
     theirs = await make_client(name="Theirs")
     e = await create_est(client, owner_h, mine)
@@ -721,18 +790,20 @@ async def test_link_to_other_clients_job_gives_400(client, db, owner_h, make_cli
 # Job status lifecycle driven by estimates (agreed rules)
 # ---------------------------------------------------------------------------
 
+@known_bug("job status lifecycle not implemented")
 async def test_drafting_estimate_moves_new_job_to_estimate_drafted(client, db, owner_h,
                                                                    make_client, make_job):
-    """EXPECTED TO FAIL until fixed."""
+    """Known bug (see the known_bug mark)."""
     c = await make_client()
     j = await make_job(client=c, status="New (No Estimates)")
     await create_est(client, owner_h, c, j)
     assert await job_status(db, j.id) == "Estimate Drafted"
 
 
+@known_bug("job status lifecycle not implemented")
 async def test_sending_estimate_moves_job_to_estimate_sent(client, db, owner_h,
                                                            make_client, make_job):
-    """EXPECTED TO FAIL until fixed."""
+    """Known bug (see the known_bug mark)."""
     c = await make_client()
     j = await make_job(client=c, status="New (No Estimates)")
     e = await create_est(client, owner_h, c, j)
@@ -759,9 +830,10 @@ async def test_drafting_another_estimate_does_not_undo_estimate_sent(
     assert await job_status(db, j.id) == "Estimate Sent"
 
 
+@known_bug("job status lifecycle not implemented")
 async def test_editing_estimate_onto_a_job_moves_it_to_estimate_drafted(
         client, db, owner_h, make_client, make_job):
-    """EXPECTED TO FAIL until fixed."""
+    """Known bug (see the known_bug mark)."""
     c = await make_client()
     j = await make_job(client=c, status="New (No Estimates)")
     e = await create_est(client, owner_h, c)
@@ -770,9 +842,10 @@ async def test_editing_estimate_onto_a_job_moves_it_to_estimate_drafted(
     assert await job_status(db, j.id) == "Estimate Drafted"
 
 
+@known_bug("job status lifecycle not implemented")
 async def test_linking_draft_estimate_moves_job_to_estimate_drafted(
         client, db, owner_h, make_client, make_job):
-    """EXPECTED TO FAIL until fixed."""
+    """Known bug (see the known_bug mark)."""
     c = await make_client()
     j = await make_job(client=c, status="New (No Estimates)")
     e = await create_est(client, owner_h, c)
@@ -781,10 +854,11 @@ async def test_linking_draft_estimate_moves_job_to_estimate_drafted(
     assert await job_status(db, j.id) == "Estimate Drafted"
 
 
+@known_bug("job status lifecycle not implemented")
 @pytest.mark.parametrize("est_status", ["Awaiting Response", "Awaiting Changes", "Approved"])
 async def test_linking_sent_estimate_moves_job_to_estimate_sent(
         client, db, owner_h, make_client, make_job, est_status):
-    """EXPECTED TO FAIL until fixed."""
+    """Known bug (see the known_bug mark)."""
     c = await make_client()
     j = await make_job(client=c, status="New (No Estimates)")
     e = await create_est(client, owner_h, c)
@@ -804,10 +878,11 @@ async def test_linking_never_moves_a_later_job_backwards(client, db, owner_h, ma
     assert await job_status(db, j.id) == "In Progress"
 
 
+@known_bug("job status lifecycle not implemented")
 @pytest.mark.parametrize("job_status_before", ["Estimate Drafted", "Estimate Sent"])
 async def test_deleting_last_estimate_reverts_job_to_new(client, db, owner_h, make_client,
                                                          make_job, job_status_before):
-    """EXPECTED TO FAIL until fixed."""
+    """Known bug (see the known_bug mark)."""
     c = await make_client()
     j = await make_job(client=c, status=job_status_before)
     e = await create_est(client, owner_h, c, j)
@@ -835,9 +910,10 @@ async def test_deleting_last_estimate_of_scheduled_job_keeps_status(
     assert await job_status(db, j.id) == "Scheduled"
 
 
+@known_bug("job status lifecycle not implemented")
 async def test_moving_last_estimate_off_job_reverts_job_to_new(client, db, owner_h,
                                                                make_client, make_job):
-    """EXPECTED TO FAIL until fixed."""
+    """Known bug (see the known_bug mark)."""
     c = await make_client()
     j = await make_job(client=c, status="Estimate Drafted")
     e = await create_est(client, owner_h, c, j)
@@ -845,3 +921,66 @@ async def test_moving_last_estimate_off_job_reverts_job_to_new(client, db, owner
     assert r.status_code == 200
     assert r.json()["job_id"] is None
     assert await job_status(db, j.id) == "New (No Estimates)"
+
+
+# ---------------------------------------------------------------------------
+# Rules added after review
+# ---------------------------------------------------------------------------
+
+@known_bug("create skips the same-client check that link-job is meant to have")
+async def test_create_estimate_on_another_clients_job_rejected(client, db, owner_h, make_client,
+                                                               make_job):
+    mine = await make_client(name="Mine", email="mine@x.com")
+    theirs = await make_client(name="Theirs", email="theirs@x.com")
+    their_job = await make_job(client=theirs)
+    r = await client.post("/estimates/", json=est_payload(mine, their_job), headers=owner_h)
+    assert r.status_code == 400
+    assert (await db.execute(select(func.count()).select_from(Estimate))).scalar_one() == 0
+
+
+@known_bug("line items accept blank names, zero/negative quantities and negative prices")
+@pytest.mark.parametrize("bad_item", [
+    {"name": "", "unit_price": 10.0, "quantity": 1},
+    {"name": "   ", "unit_price": 10.0, "quantity": 1},
+    {"name": "Wash", "unit_price": 10.0, "quantity": 0},
+    {"name": "Wash", "unit_price": 10.0, "quantity": -1},
+    {"name": "Wash", "unit_price": -10.0, "quantity": 1},
+], ids=["blank-name", "spaces-name", "zero-qty", "negative-qty", "negative-price"])
+async def test_estimate_rejects_bad_line_items(client, db, owner_h, make_client, bad_item):
+    c = await make_client()
+    r = await client.post("/estimates/", json=est_payload(c, items=[bad_item]), headers=owner_h)
+    assert r.status_code in (400, 422)
+    assert (await db.execute(select(func.count()).select_from(Estimate))).scalar_one() == 0
+
+
+async def test_free_line_item_is_allowed(client, owner_h, make_client):
+    """A $0 line (for example a free add-on) is fine; only negatives are rejected."""
+    c = await make_client()
+    body = await create_est(client, owner_h, c,
+                            items=[{"name": "Free touch-up", "unit_price": 0.0, "quantity": 1}])
+    assert body["total"] == 0
+
+
+async def test_linking_moves_estimate_to_top_of_list(client, owner_h, make_client, make_job):
+    c = await make_client()
+    j = await make_job(client=c)
+    a = await create_est(client, owner_h, c)
+    b = await create_est(client, owner_h, c)
+    r = await client.post(f"/estimates/{a['id']}/link-job",
+                          json={"job_id": j.id, "address": j.address}, headers=owner_h)
+    assert r.status_code == 200, r.text
+    ids = [e["id"] for e in (await client.get("/estimates/", headers=owner_h)).json()]
+    assert ids == [a["id"], b["id"]]
+
+
+async def test_customer_approval_moves_estimate_to_top_of_list(client, owner_h, make_client):
+    c = await make_client()
+    a = await create_est(client, owner_h, c)
+    b = await create_est(client, owner_h, c)
+    await send_est(client, owner_h, a["id"])
+    await send_est(client, owner_h, b["id"])
+    r = await client.post(f"/public/estimates/{a['public_token']}/approve",
+                          json={"signature": "Jane Doe"})
+    assert r.status_code == 200, r.text
+    ids = [e["id"] for e in (await client.get("/estimates/", headers=owner_h)).json()]
+    assert ids == [a["id"], b["id"]]

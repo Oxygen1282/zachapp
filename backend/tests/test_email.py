@@ -108,7 +108,8 @@ def test_estimate_email_contents():
     assert "Jane Doe" in html
     assert "Rad Power Washing" in html
     assert "Estimate #007" in html
-    assert "http://frontend.test/estimate/tok123" in html
+    # The button itself (the link also appears as plain text under it).
+    assert 'href="http://frontend.test/estimate/tok123"' in html
 
 
 def test_estimate_email_without_number():
@@ -122,7 +123,7 @@ def test_invoice_email_contents():
     assert "Jane Doe" in html
     assert "Rad Renovations" in html
     assert "Invoice #2026007" in html
-    assert "http://frontend.test/api/public/invoices/tok456/pay" in html
+    assert 'href="http://frontend.test/api/public/invoices/tok456/pay"' in html
 
 
 def test_invoice_email_without_number():

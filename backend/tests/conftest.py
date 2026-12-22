@@ -12,7 +12,9 @@ What lives here:
   * Small factory helpers for seeding rows directly.
 
 Run (from the host):
-    docker compose exec backend conda run -n myapp pytest tests
+    docker compose exec backend conda run -n myapp pytest tests                # quick
+    docker compose exec backend conda run -n myapp pytest tests \
+        --cov=/app/app --cov-config=/app/tests/.coveragerc --cov-report=term-missing
 """
 
 import os
@@ -58,10 +60,12 @@ os.environ["CORS_ORIGINS"] = "http://localhost:5173, http://frontend.test"
 
 import hashlib
 import hmac
+import io
 import json
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 import pytest_asyncio
@@ -88,6 +92,82 @@ app = app_main.app
 
 DEFAULT_PASSWORD = "password123"
 
+# The business is in Akron, Ohio (Eastern time). Agreed rule: "which day it is"
+# (timesheet dates, dates printed on PDFs, the year in estimate/invoice
+# numbers) follows business local time, while storage stays UTC.
+BUSINESS_TZ = ZoneInfo("America/New_York")
+
+
+def business_year() -> str:
+    """The year estimate/invoice numbers should use right now."""
+    return str(datetime.now(BUSINESS_TZ).year)
+
+
+# ---------------------------------------------------------------------------
+# Shared assertion helpers.
+# ---------------------------------------------------------------------------
+
+def known_bug(reason: str):
+    """Mark a test that fails today because of a known bug.
+
+    strict=True: while the bug exists the test shows as 'xfailed' (suite stays
+    green). Once the bug is fixed the test 'XPASS'es and the run goes RED, as a
+    reminder to delete this mark so the test protects the fix from then on.
+    """
+    return pytest.mark.xfail(strict=True, reason=reason)
+
+
+def assert_not_found(r, detail: str | None = None):
+    """A 404 produced by the app ("Job not found"), not FastAPI's own 404 for a
+    route that doesn't exist (detail "Not Found"). Without this, renaming or
+    deleting a route would still make every 'not found' test pass."""
+    assert r.status_code == 404, r.text
+    body = r.json()
+    assert body.get("detail") != "Not Found", "route missing: got FastAPI's default 404"
+    if detail is not None:
+        assert body["detail"] == detail
+
+
+def pdf_text(source) -> str:
+    """Text a customer would see in a PDF (bytes or a file path)."""
+    import pypdf
+
+    if isinstance(source, (str, os.PathLike)):
+        with open(source, "rb") as f:
+            source = f.read()
+    reader = pypdf.PdfReader(io.BytesIO(source))
+    text = "\n".join(page.extract_text() or "" for page in reader.pages)
+    return text.replace("\xa0", " ")      # non-breaking spaces -> plain spaces
+
+
+def pdf_image_count(source) -> int:
+    import pypdf
+
+    if isinstance(source, (str, os.PathLike)):
+        with open(source, "rb") as f:
+            source = f.read()
+    reader = pypdf.PdfReader(io.BytesIO(source))
+    return sum(len(page.images) for page in reader.pages)
+
+
+def frozen_datetime(at: datetime):
+    """A drop-in for the `datetime` class whose now() always returns `at`.
+
+    Used with monkeypatch on a service module's `datetime` name, e.g.
+        monkeypatch.setattr("services.invoice_service.datetime", frozen_datetime(t))
+    now(tz) converts the frozen instant into tz, like the real thing."""
+
+    class _Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at if tz is None else at.astimezone(tz)
+
+        @classmethod
+        def utcnow(cls):
+            return at.astimezone(timezone.utc).replace(tzinfo=None)
+
+    return _Frozen
+
 
 # ---------------------------------------------------------------------------
 # 3. Database: create once per run, truncate after every test.
@@ -99,6 +179,9 @@ def _create_test_database() -> None:
     with maint.connect() as conn:
         conn.execute(text(f'DROP DATABASE IF EXISTS "{TEST_DB_NAME}" WITH (FORCE)'))
         conn.execute(text(f'CREATE DATABASE "{TEST_DB_NAME}"'))
+        # Throwaway database: don't wait for each commit to hit the disk.
+        # (Big speed-up on Docker Desktop volumes; never use outside tests.)
+        conn.execute(text(f'ALTER DATABASE "{TEST_DB_NAME}" SET synchronous_commit = off'))
     maint.dispose()
 
     from alembic import command
@@ -124,10 +207,14 @@ def test_database():
 async def engine(test_database):
     eng = create_async_engine(TEST_DATABASE_URL, poolclass=NullPool)
     yield eng
-    # Clean slate for the next test.
-    tables = ", ".join(f'"{t.name}"' for t in Base.metadata.sorted_tables)
+    # Clean slate for the next test. DELETE (children first) + resetting the id
+    # sequences is much faster than TRUNCATE for a handful of rows, because
+    # TRUNCATE creates new table files every time.
     async with eng.begin() as conn:
-        await conn.execute(text(f"TRUNCATE TABLE {tables} RESTART IDENTITY CASCADE"))
+        for table in reversed(Base.metadata.sorted_tables):
+            await conn.execute(text(f'DELETE FROM "{table.name}"'))
+        await conn.execute(text(
+            "SELECT setval(c.oid, 1, false) FROM pg_class c WHERE c.relkind = 'S'"))
     await eng.dispose()
 
 
@@ -282,10 +369,36 @@ def fake_email(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def pdf_dir(monkeypatch, tmp_path):
-    """Every test: PDFs are rendered for real, but into a temp folder."""
+    """Every test: PDFs are written into a temp folder."""
     out = tmp_path / "pdfs"
     monkeypatch.setattr("services.pdf_service.OUTPUT_DIR", str(out))
     return out
+
+
+class _FastFakeHTML:
+    """Stand-in for weasyprint.HTML: the Jinja template is still rendered (so
+    template errors still fail tests), but no real PDF layout is done. The file
+    starts with %PDF and contains the rendered HTML."""
+
+    def __init__(self, string=None, base_url=None, **kwargs):
+        self.string = string or ""
+
+    def write_pdf(self, target=None, **kwargs):
+        data = b"%PDF-1.7\n% fast fake render (tests)\n" + self.string.encode("utf-8")
+        if target is None:
+            return data
+        with open(target, "wb") as f:
+            f.write(data)
+
+
+@pytest.fixture(autouse=True)
+def fast_pdfs(request, monkeypatch):
+    """Real WeasyPrint rendering is slow (about half the suite's runtime), so it
+    is faked everywhere except tests marked @pytest.mark.real_pdf, which read
+    the text of genuine PDFs."""
+    if request.node.get_closest_marker("real_pdf"):
+        return
+    monkeypatch.setattr("services.pdf_service.HTML", _FastFakeHTML)
 
 
 @dataclass

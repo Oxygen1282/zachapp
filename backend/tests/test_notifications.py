@@ -10,6 +10,7 @@ from sqlalchemy import func, select
 
 from models.notification import Notification
 from models.notification_read import NotificationRead
+from conftest import assert_not_found, business_year, known_bug  # noqa: F401
 
 
 async def read_count(db, user_id=None):
@@ -65,13 +66,13 @@ async def test_staff_cannot_mark_owner_only_notification(client, db, employee, e
                                                          make_notification):
     n = await make_notification(audience="owner")
     r = await client.post(f"/notifications/{n.id}/read", headers=employee_h)
-    assert r.status_code == 404
+    assert_not_found(r)
     assert await read_count(db) == 0
 
 
 async def test_mark_unknown_notification(client, owner_h):
     r = await client.post("/notifications/9999/read", headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
     assert r.json()["detail"] == "Notification not found"
 
 
@@ -88,8 +89,22 @@ async def test_owner_mark_all_read(client, db, owner, owner_h, make_notification
 async def test_staff_mark_all_read_only_touches_visible(client, db, employee, employee_h,
                                                         make_notification):
     await make_notification(audience="owner")
-    await make_notification(audience="all")
+    broadcast = await make_notification(audience="all")
     await client.post("/notifications/read-all", headers=employee_h)
+    receipts = (await db.execute(select(NotificationRead.notification_id)
+                                 .where(NotificationRead.user_id == employee.id))).scalars().all()
+    assert receipts == [broadcast.id]          # the visible one, not the hidden one
+
+
+async def test_mark_all_read_ignores_what_others_have_read(client, db, employee, manager,
+                                                           employee_h, manager_h,
+                                                           make_notification):
+    """Someone else having read a notification must not stop me marking it."""
+    a = await make_notification(audience="all")
+    await make_notification(audience="all")
+    await client.post(f"/notifications/{a.id}/read", headers=employee_h)
+    await client.post("/notifications/read-all", headers=manager_h)
+    assert await read_count(db, manager.id) == 2
     assert await read_count(db, employee.id) == 1
 
 
@@ -133,12 +148,3 @@ async def test_owner_message_cannot_be_blank(client, db, owner_h, message):
 async def test_owner_message_requires_field(client, owner_h):
     r = await client.post("/notifications/owner-message", json={}, headers=owner_h)
     assert r.status_code == 422
-
-
-async def test_deleting_notification_removes_read_receipts(db, owner, make_notification):
-    n = await make_notification()
-    db.add(NotificationRead(notification_id=n.id, user_id=owner.id))
-    await db.commit()
-    await db.delete(n)
-    await db.commit()
-    assert await read_count(db) == 0

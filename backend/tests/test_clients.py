@@ -15,6 +15,7 @@ from models.client import Client
 from models.client_address import ClientAddress
 from models.estimate import Estimate
 from models.job import Job
+from conftest import assert_not_found, business_year, known_bug  # noqa: F401
 
 ADDR_1 = {"street": "1 Main St", "street_line2": "Apt 2", "city": "Boise",
           "state": "ID", "zip": "83702"}
@@ -27,6 +28,14 @@ def client_payload(**overrides):
             "addresses": [ADDR_1, ADDR_2]}
     data.update(overrides)
     return data
+
+
+ADDR_FIELDS = ("street", "street_line2", "city", "state", "zip")
+
+
+def addr_set(addresses):
+    """Every field of every address, so a lost line 2 or swapped city/state shows."""
+    return {tuple(a[f] for f in ADDR_FIELDS) for a in addresses}
 
 
 async def address_count(db, client_id):
@@ -47,10 +56,13 @@ async def test_create_client_with_addresses(client, db, manager_h):
     assert body["phone"] == "555-1234"
     assert body["email"] == "jane@x.com"
     assert len(body["addresses"]) == 2
-    streets = {a["street"] for a in body["addresses"]}
-    assert streets == {"1 Main St", "9 Oak Ave"}
+    assert addr_set(body["addresses"]) == addr_set([ADDR_1, ADDR_2])
     assert all("id" in a for a in body["addresses"])
 
+    rows = (await db.execute(select(ClientAddress)
+                             .where(ClientAddress.client_id == body["id"]))).scalars().all()
+    assert addr_set([{f: getattr(a, f) for f in ADDR_FIELDS} for a in rows]) == \
+        addr_set([ADDR_1, ADDR_2])
     row = await reload(db, Client, body["id"])
     assert row.last_modified >= before - timedelta(seconds=1)
     assert await address_count(db, body["id"]) == 2
@@ -101,6 +113,7 @@ async def test_list_clients_includes_addresses(client, manager_h, make_client):
 
 
 async def test_get_client(client, employee_h, make_client):
+    await make_client(name="Someone Else", email="else@x.com")
     c = await make_client(name="Fetch Me")
     r = await client.get(f"/clients/{c.id}", headers=employee_h)
     assert r.status_code == 200
@@ -110,7 +123,7 @@ async def test_get_client(client, employee_h, make_client):
 
 async def test_get_client_not_found(client, employee_h):
     r = await client.get("/clients/9999", headers=employee_h)
-    assert r.status_code == 404
+    assert_not_found(r)
     assert r.json()["detail"] == "Client not found"
 
 
@@ -132,7 +145,7 @@ async def test_update_client_fields_and_replace_addresses(client, db, manager_h,
     assert body["name"] == "New Name"
     assert body["phone"] is None
     assert body["email"] == "new@x.com"
-    assert [a["street"] for a in body["addresses"]] == ["9 Oak Ave"]
+    assert addr_set(body["addresses"]) == addr_set([ADDR_2])
 
     # The old address row is gone from the database, not just unlinked.
     assert await reload(db, ClientAddress, old_addr_id) is None
@@ -161,7 +174,7 @@ async def test_update_client_does_not_change_existing_job_addresses(
 
 async def test_update_client_not_found(client, manager_h):
     r = await client.put("/clients/9999", json=client_payload(), headers=manager_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 # ---------------------------------------------------------------------------
@@ -197,6 +210,37 @@ async def test_delete_client_with_estimates_blocked(client, db, manager_h, make_
     assert await reload(db, Client, c.id) is not None
 
 
+async def test_delete_client_ignores_other_clients_jobs_and_estimates(client, db, manager_h,
+                                                                       make_job, make_client):
+    """The guards must count only THIS client's jobs/estimates."""
+    busy = await make_client(name="Busy", email="busy@x.com")
+    await make_job(client=busy)
+    db.add(Estimate(client_id=busy.id, address="x", job_type="Rad Power Washing",
+                    public_token=secrets.token_urlsafe(16)))
+    await db.commit()
+    idle = await make_client(name="Idle", email="idle@x.com")
+    r = await client.delete(f"/clients/{idle.id}", headers=manager_h)
+    assert r.status_code == 200
+    assert await reload(db, Client, idle.id) is None
+    assert await reload(db, Client, busy.id) is not None
+
+
+@known_bug("blank client names are accepted")
+@pytest.mark.parametrize("name", ["", "   "])
+async def test_create_client_blank_name_rejected(client, db, manager_h, name):
+    r = await client.post("/clients/", json=client_payload(name=name), headers=manager_h)
+    assert r.status_code in (400, 422)
+    assert (await db.execute(select(func.count()).select_from(Client))).scalar_one() == 0
+
+
+@known_bug("blank client names are accepted")
+async def test_update_client_blank_name_rejected(client, db, manager_h, make_client):
+    c = await make_client(name="Keep Me")
+    r = await client.put(f"/clients/{c.id}", json=client_payload(name="  "), headers=manager_h)
+    assert r.status_code in (400, 422)
+    assert (await reload(db, Client, c.id)).name == "Keep Me"
+
+
 async def test_delete_client_not_found(client, manager_h):
     r = await client.delete("/clients/9999", headers=manager_h)
-    assert r.status_code == 404
+    assert_not_found(r)

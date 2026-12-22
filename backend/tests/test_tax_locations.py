@@ -9,6 +9,7 @@ from conftest import SAMPLE_ITEMS, reload
 from models.estimate import Estimate
 from models.tax_location import TaxLocation
 from services.tax_location_service import format_tax_label
+from conftest import assert_not_found, business_year, known_bug  # noqa: F401
 
 
 async def test_create_tax_location(client, db, owner_h):
@@ -39,6 +40,14 @@ async def test_create_tax_location_validation(client, owner_h, payload):
     assert r.status_code == 422
 
 
+@known_bug("blank tax location names are accepted")
+@pytest.mark.parametrize("name", ["", "   "])
+async def test_blank_name_rejected(client, owner_h, name):
+    r = await client.post("/tax_locations/", json={"name": name, "percentage": 6},
+                          headers=owner_h)
+    assert r.status_code in (400, 422)
+
+
 async def test_duplicate_name_rejected(client, owner_h):
     await client.post("/tax_locations/", json={"name": "Boise", "percentage": 6},
                       headers=owner_h)
@@ -59,7 +68,7 @@ async def test_get_tax_location_and_not_found(client, owner_h, make_tax):
     t = await make_tax()
     assert (await client.get(f"/tax_locations/{t.id}", headers=owner_h)).status_code == 200
     r = await client.get("/tax_locations/9999", headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
     assert r.json()["detail"] == "Tax location not found"
 
 
@@ -97,7 +106,7 @@ async def test_update_tax_location_negative_rejected(client, owner_h, make_tax):
 async def test_update_tax_location_not_found(client, owner_h):
     r = await client.put("/tax_locations/9999", json={"name": "x", "percentage": 1},
                          headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 async def test_delete_tax_location(client, db, owner_h, make_tax):
@@ -125,8 +134,10 @@ async def test_delete_tax_location_in_use_unlinks_estimates(client, db, owner_h,
 
 async def test_delete_tax_location_not_found(client, owner_h):
     r = await client.delete("/tax_locations/9999", headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 def test_format_tax_label():
+    """Kept on purpose: nothing calls format_tax_label yet. Delete with the
+    helper if it is dropped."""
     assert format_tax_label(TaxLocation(name="Boise City", percentage=6.0)) == "Boise City (6.0%)"

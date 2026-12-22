@@ -9,6 +9,7 @@ import pytest
 from conftest import reload
 from models.item import Item
 from models.material import Material
+from conftest import assert_not_found, business_year, known_bug  # noqa: F401
 
 # ---------------------------------------------------------------------------
 # Items
@@ -42,6 +43,14 @@ async def test_create_item_requires_name(client, owner_h):
     assert r.status_code == 422
 
 
+@known_bug("blank catalog names are accepted")
+@pytest.mark.parametrize("name", ["", "   "])
+async def test_item_blank_name_rejected(client, db, owner_h, name):
+    r = await client.post("/items/", json={"name": name}, headers=owner_h)
+    assert r.status_code in (400, 422)
+    assert (await client.get("/items/", headers=owner_h)).json() == []
+
+
 async def test_list_items(client, owner_h):
     for n in ("A", "B"):
         await client.post("/items/", json={"name": n}, headers=owner_h)
@@ -53,7 +62,7 @@ async def test_get_item_and_not_found(client, owner_h):
     i = (await client.post("/items/", json={"name": "A"}, headers=owner_h)).json()
     assert (await client.get(f"/items/{i['id']}", headers=owner_h)).json()["name"] == "A"
     r = await client.get("/items/9999", headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
     assert r.json()["detail"] == "Item not found"
 
 
@@ -82,7 +91,7 @@ async def test_update_item_to_taken_name(client, owner_h):
 
 async def test_update_item_not_found(client, owner_h):
     r = await client.put("/items/9999", json={"name": "A"}, headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 async def test_delete_item(client, db, owner_h):
@@ -95,7 +104,7 @@ async def test_delete_item(client, db, owner_h):
 
 async def test_delete_item_not_found(client, owner_h):
     r = await client.delete("/items/9999", headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 async def test_deleting_catalog_item_keeps_existing_estimate_lines(client, owner_h,
@@ -137,6 +146,14 @@ async def test_create_material_requires_name(client, owner_h):
     assert r.status_code == 422
 
 
+@known_bug("blank catalog names are accepted")
+@pytest.mark.parametrize("name", ["", "   "])
+async def test_material_blank_name_rejected(client, owner_h, name):
+    r = await client.post("/materials/", json={"name": name}, headers=owner_h)
+    assert r.status_code in (400, 422)
+    assert (await client.get("/materials/", headers=owner_h)).json() == []
+
+
 async def test_list_materials(client, owner_h):
     for n in ("Soap", "Gas"):
         await client.post("/materials/", json={"name": n}, headers=owner_h)
@@ -148,7 +165,7 @@ async def test_get_material_and_not_found(client, owner_h):
     m = (await client.post("/materials/", json={"name": "Soap"}, headers=owner_h)).json()
     assert (await client.get(f"/materials/{m['id']}", headers=owner_h)).json()["name"] == "Soap"
     r = await client.get("/materials/9999", headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
     assert r.json()["detail"] == "Material not found"
 
 
@@ -174,7 +191,7 @@ async def test_update_material_to_taken_name(client, owner_h):
 
 async def test_update_material_not_found(client, owner_h):
     r = await client.put("/materials/9999", json={"name": "x"}, headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 async def test_delete_material(client, db, owner_h):
@@ -187,4 +204,4 @@ async def test_delete_material(client, db, owner_h):
 
 async def test_delete_material_not_found(client, owner_h):
     r = await client.delete("/materials/9999", headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)

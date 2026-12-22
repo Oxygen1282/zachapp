@@ -6,13 +6,15 @@ Time passing is simulated by moving stored timestamps back.
 
 from datetime import date, datetime, timedelta, timezone
 
+import asyncio
+
 import pytest
 from sqlalchemy import func, select
 
-from conftest import DEFAULT_PASSWORD, reload
+from conftest import DEFAULT_PASSWORD, frozen_datetime, reload
 from models.notification import Notification
 from models.timesheet import Timesheet
-from services.timesheet_service import _minutes_between
+from conftest import assert_not_found, business_year, known_bug  # noqa: F401
 
 
 async def open_shift(db, user_id):
@@ -45,7 +47,8 @@ async def test_clock_in(client, db, employee, employee_h):
     assert body["payable_time"] is None
     clock_in = datetime.fromisoformat(body["clock_in"])
     assert clock_in >= before - timedelta(seconds=1)
-    assert body["date"] == clock_in.date().isoformat()
+    # Which calendar day the shift is filed under is covered by the
+    # frozen-clock tests at the bottom of this file.
 
 
 async def test_clock_in_notifies_owner(client, db, employee_h):
@@ -306,7 +309,7 @@ async def test_edit_shift_not_found(client, manager_h):
     d = datetime(2026, 3, 2, 8, tzinfo=timezone.utc)
     r = await client.put("/timesheets/9999", json=edit_payload(d, d + timedelta(hours=1)),
                          headers=manager_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 # ---------------------------------------------------------------------------
@@ -343,7 +346,7 @@ async def test_delete_open_shift_allowed(client, db, employee, owner_h, make_shi
 async def test_delete_shift_not_found(client, owner_h):
     r = await client.post("/timesheets/9999/delete", json={"password": DEFAULT_PASSWORD},
                           headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 async def test_delete_shift_requires_password(client, owner_h, employee, make_shift):
@@ -353,10 +356,73 @@ async def test_delete_shift_requires_password(client, owner_h, employee, make_sh
 
 
 # ---------------------------------------------------------------------------
-# Helper
+# Rounding (through the real clock-out, not the private helper)
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("seconds, minutes", [(0, 0), (59, 0), (60, 1), (119, 1), (8 * 3600, 480)])
-def test_minutes_between_rounds_down(seconds, minutes):
-    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    assert _minutes_between(start, start + timedelta(seconds=seconds)) == minutes
+@pytest.mark.parametrize("worked_seconds, minutes", [(30, 0), (90, 1), (8 * 3600 + 50, 480)])
+async def test_clock_out_drops_partial_minutes(client, db, employee, employee_h,
+                                               worked_seconds, minutes):
+    await client.post("/timesheets/clock-in", headers=employee_h)
+    shift = await open_shift(db, employee.id)
+    row = await reload(db, Timesheet, shift.id)
+    row.clock_in = datetime.now(timezone.utc) - timedelta(seconds=worked_seconds)
+    await db.commit()
+    r = await client.post("/timesheets/clock-out", headers=employee_h)
+    assert r.json()["payable_time"] == minutes
+
+
+# ---------------------------------------------------------------------------
+# Rules added after review
+# ---------------------------------------------------------------------------
+
+async def test_edit_with_no_break(client, db, employee, manager_h, make_shift):
+    d = datetime(2026, 3, 2, 13, tzinfo=timezone.utc)
+    s = await make_shift(employee, d, d + timedelta(hours=8), break_time=30, payable_time=450)
+    r = await client.put(f"/timesheets/{s.id}",
+                         json=edit_payload(d, d + timedelta(hours=8), 0), headers=manager_h)
+    assert r.status_code == 200
+    assert r.json()["break_time"] == 0
+    assert r.json()["payable_time"] == 480
+
+
+@known_bug("two simultaneous clock-ins both create a shift")
+async def test_simultaneous_clock_ins_make_one_shift(client, db, employee, employee_h):
+    results = await asyncio.gather(*[client.post("/timesheets/clock-in", headers=employee_h)
+                                     for _ in range(2)])
+    assert sorted(r.status_code for r in results) == [200, 400]
+    count = (await db.execute(select(func.count()).select_from(Timesheet)
+                              .where(Timesheet.user_id == employee.id))).scalar_one()
+    assert count == 1
+    # And the follow-up actions keep working.
+    assert (await client.get("/timesheets/current", headers=employee_h)).status_code == 200
+    assert (await client.post("/timesheets/clock-out", headers=employee_h)).status_code == 200
+
+
+async def test_midday_clock_in_is_filed_under_today(client, employee_h, monkeypatch):
+    """Noon in Akron: UTC and Eastern agree on the date."""
+    monkeypatch.setattr("services.timesheet_service.datetime",
+                        frozen_datetime(datetime(2026, 3, 2, 17, 0, tzinfo=timezone.utc)))
+    r = await client.post("/timesheets/clock-in", headers=employee_h)
+    assert r.json()["date"] == "2026-03-02"
+
+
+@known_bug("shift dates use the UTC day, not business local (Eastern) time")
+async def test_evening_clock_in_is_filed_under_local_day(client, employee_h, monkeypatch):
+    """9 p.m. Mar 2 in Akron is already Mar 3 in UTC; the shift belongs to Mar 2."""
+    monkeypatch.setattr("services.timesheet_service.datetime",
+                        frozen_datetime(datetime(2026, 3, 3, 2, 0, tzinfo=timezone.utc)))
+    r = await client.post("/timesheets/clock-in", headers=employee_h)
+    assert r.json()["date"] == "2026-03-02"
+
+
+@known_bug("shift dates use the UTC day, not business local (Eastern) time")
+async def test_edited_evening_shift_is_filed_under_local_day(client, db, employee, manager_h,
+                                                             make_shift):
+    d = datetime(2026, 3, 1, 13, tzinfo=timezone.utc)
+    s = await make_shift(employee, d, d + timedelta(hours=1), payable_time=60)
+    evening = datetime(2026, 3, 3, 0, 30, tzinfo=timezone.utc)     # 7:30 p.m. Mar 2, Eastern
+    r = await client.put(f"/timesheets/{s.id}",
+                         json=edit_payload(evening, evening + timedelta(hours=2)),
+                         headers=manager_h)
+    assert r.status_code == 200
+    assert (await reload(db, Timesheet, s.id)).date == date(2026, 3, 2)

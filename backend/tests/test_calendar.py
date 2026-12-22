@@ -7,6 +7,7 @@ import pytest
 
 from conftest import reload
 from models.scheduled_job import ScheduledJob
+from conftest import assert_not_found, business_year, known_bug  # noqa: F401
 
 
 def event_payload(**overrides):
@@ -66,6 +67,7 @@ async def test_list_events_visible_to_employees(client, manager_h, employee_h):
 
 
 async def test_get_event(client, manager_h, employee_h):
+    await client.post("/scheduled_jobs/", json=event_payload(job_name="Other"), headers=manager_h)
     e = (await client.post("/scheduled_jobs/", json=event_payload(), headers=manager_h)).json()
     r = await client.get(f"/scheduled_jobs/{e['id']}", headers=employee_h)
     assert r.status_code == 200
@@ -74,7 +76,7 @@ async def test_get_event(client, manager_h, employee_h):
 
 async def test_get_event_not_found(client, employee_h):
     r = await client.get("/scheduled_jobs/9999", headers=employee_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 async def test_update_event_name_comments_employees(client, db, manager_h, employee):
@@ -98,8 +100,9 @@ async def test_update_event_can_clear_employees(client, db, manager_h, employee)
     assert (await reload(db, ScheduledJob, e["id"])).employees == []
 
 
+@known_bug("update_scheduled_job ignores the new dates")
 async def test_update_event_moves_dates(client, db, manager_h):
-    """EXPECTED TO FAIL until fixed: edits currently ignore new dates."""
+    """Known bug (see the known_bug mark): edits currently ignore new dates."""
     e = (await client.post("/scheduled_jobs/", json=event_payload(), headers=manager_h)).json()
     r = await client.put(f"/scheduled_jobs/{e['id']}", json=event_payload(
         job_start_date="2026-05-06T09:00:00+00:00",
@@ -111,11 +114,12 @@ async def test_update_event_moves_dates(client, db, manager_h):
 
 async def test_update_event_not_found(client, manager_h):
     r = await client.put("/scheduled_jobs/9999", json=event_payload(), headers=manager_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
+@known_bug("no end-after-start check")
 async def test_event_ending_before_start_rejected_on_create(client, db, manager_h):
-    """EXPECTED TO FAIL until fixed: end must not be before start."""
+    """Known bug (see the known_bug mark): end must not be before start."""
     r = await client.post("/scheduled_jobs/", json=event_payload(
         job_start_date="2026-05-04T08:00:00+00:00",
         job_end_date="2026-05-03T08:00:00+00:00"), headers=manager_h)
@@ -123,8 +127,9 @@ async def test_event_ending_before_start_rejected_on_create(client, db, manager_
     assert (await client.get("/scheduled_jobs/", headers=manager_h)).json() == []
 
 
+@known_bug("no end-after-start check")
 async def test_event_ending_before_start_rejected_on_edit(client, db, manager_h):
-    """EXPECTED TO FAIL until fixed."""
+    """Known bug (see the known_bug mark)."""
     e = (await client.post("/scheduled_jobs/", json=event_payload(), headers=manager_h)).json()
     r = await client.put(f"/scheduled_jobs/{e['id']}", json=event_payload(
         job_start_date="2026-05-04T08:00:00+00:00",
@@ -139,10 +144,11 @@ async def test_event_with_same_start_and_end_allowed(client, manager_h):
     assert r.status_code == 200
 
 
+@known_bug("assigned employee IDs are not checked")
 @pytest.mark.parametrize("who", ["unknown", "inactive", "owner"])
 async def test_event_rejects_non_assignable_employees(client, manager_h, make_user, owner,
                                                       who):
-    """EXPECTED TO FAIL until fixed: only active Employees/Managers can be assigned."""
+    """Known bug (see the known_bug mark): only active Employees/Managers can be assigned."""
     if who == "unknown":
         bad_id = 9999
     elif who == "inactive":
@@ -154,14 +160,50 @@ async def test_event_rejects_non_assignable_employees(client, manager_h, make_us
     assert r.status_code in (400, 422)
 
 
+@known_bug("assigned employee IDs are not checked")
 async def test_event_edit_rejects_unknown_employee(client, db, manager_h, employee):
-    """EXPECTED TO FAIL until fixed."""
+    """Known bug (see the known_bug mark)."""
     e = (await client.post("/scheduled_jobs/", json=event_payload(employees=[employee.id]),
                            headers=manager_h)).json()
     r = await client.put(f"/scheduled_jobs/{e['id']}", json=event_payload(employees=[9999]),
                          headers=manager_h)
     assert r.status_code in (400, 422)
     assert (await reload(db, ScheduledJob, e["id"])).employees == [employee.id]
+
+
+@known_bug("assigned employee IDs are not checked")
+async def test_event_edit_rejects_newly_added_inactive_worker(client, db, manager_h, employee,
+                                                              make_user):
+    gone = await make_user("Employee", is_active=False)
+    e = (await client.post("/scheduled_jobs/", json=event_payload(employees=[employee.id]),
+                           headers=manager_h)).json()
+    r = await client.put(f"/scheduled_jobs/{e['id']}",
+                         json=event_payload(employees=[employee.id, gone.id]), headers=manager_h)
+    assert r.status_code in (400, 422)
+    assert (await reload(db, ScheduledJob, e["id"])).employees == [employee.id]
+
+
+async def test_event_edit_keeps_worker_deactivated_since(client, db, manager_h, owner_h,
+                                                         employee):
+    """Agreed rule: workers already on an event may stay after being deactivated;
+    only newly added workers must be active. Renaming such an event must work."""
+    e = (await client.post("/scheduled_jobs/", json=event_payload(employees=[employee.id]),
+                           headers=manager_h)).json()
+    await client.post(f"/users/{employee.id}/deactivate", headers=owner_h)
+    r = await client.put(f"/scheduled_jobs/{e['id']}",
+                         json=event_payload(job_name="Renamed", employees=[employee.id]),
+                         headers=manager_h)
+    assert r.status_code == 200
+    row = await reload(db, ScheduledJob, e["id"])
+    assert (row.job_name, row.employees) == ("Renamed", [employee.id])
+
+
+@known_bug("blank event names are accepted")
+@pytest.mark.parametrize("name", ["", "   "])
+async def test_event_blank_name_rejected(client, manager_h, name):
+    r = await client.post("/scheduled_jobs/", json=event_payload(job_name=name),
+                          headers=manager_h)
+    assert r.status_code in (400, 422)
 
 
 async def test_delete_event(client, db, manager_h):
@@ -174,4 +216,4 @@ async def test_delete_event(client, db, manager_h):
 
 async def test_delete_event_not_found(client, manager_h):
     r = await client.delete("/scheduled_jobs/9999", headers=manager_h)
-    assert r.status_code == 404
+    assert_not_found(r)

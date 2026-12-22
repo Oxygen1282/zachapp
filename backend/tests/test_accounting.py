@@ -8,6 +8,7 @@ import pytest
 from conftest import DEFAULT_PASSWORD, reload
 from models.job_finances import JobFinances
 from models.user import User
+from conftest import assert_not_found, business_year, known_bug  # noqa: F401
 
 
 def fin_payload(job, **overrides):
@@ -60,7 +61,7 @@ async def test_negative_profit_is_allowed(client, owner_h, make_job):
 async def test_create_finances_job_not_found(client, owner_h, make_job):
     j = await make_job()
     r = await client.post("/finances/", json=fin_payload(j, job_id=9999), headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
     assert r.json()["detail"] == "Job does not exist"
 
 
@@ -124,17 +125,20 @@ async def test_list_finances_most_recently_modified_first(client, owner_h, make_
 
 
 async def test_get_finances_by_job(client, owner_h, make_job):
+    other = await make_job(description="other")
+    await client.post("/finances/", json=fin_payload(other, money_in=999.0), headers=owner_h)
     j = await make_job()
     await client.post("/finances/", json=fin_payload(j, money_in=42.0), headers=owner_h)
     r = await client.get(f"/finances/{j.id}", headers=owner_h)
     assert r.status_code == 200
     assert r.json()["money_in"] == 42.0
+    assert r.json()["job_id"] == j.id
 
 
 async def test_get_finances_not_found(client, owner_h, make_job):
     j = await make_job()
     r = await client.get(f"/finances/{j.id}", headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
     assert r.json()["detail"] == "Finances not found for this job"
 
 
@@ -152,6 +156,11 @@ async def test_update_finances_recomputes(client, db, owner_h, make_job, employe
     assert body["total_labor_cost"] == pytest.approx(200.0)
     assert body["job_profit"] == pytest.approx(600.0)
     assert body["last_modified"] > created["last_modified"]
+    # The lists themselves are saved, not just the totals.
+    row = (await client.get(f"/finances/{j.id}", headers=owner_h)).json()
+    assert row["money_in"] == 1000.0
+    assert row["materials_out"] == {"Paint": 200.0}
+    assert [(e["user_id"], e["hours"]) for e in row["employees_out"]] == [(employee.id, 10.0)]
 
 
 async def test_update_keeps_frozen_rate_when_sent_back(client, db, owner_h, make_job, employee):
@@ -188,7 +197,7 @@ async def test_update_without_rate_freezes_current_pay_rate(client, db, owner_h,
 async def test_update_finances_not_found(client, owner_h, make_job):
     j = await make_job()
     r = await client.put(f"/finances/{j.id}", json={"money_in": 1.0}, headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 async def test_update_finances_unknown_employee(client, owner_h, make_job):
@@ -226,4 +235,34 @@ async def test_delete_finances(client, db, owner_h, make_job):
 async def test_delete_finances_not_found(client, owner_h, make_job):
     j = await make_job()
     r = await client.delete(f"/finances/{j.id}", headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
+
+
+# ---------------------------------------------------------------------------
+# Rules added after review: no negative money or hours
+# ---------------------------------------------------------------------------
+
+@known_bug("negative money in, costs, rates and hours are accepted")
+@pytest.mark.parametrize("field", ["money_in", "material_cost", "rate", "hours"])
+async def test_negative_amounts_rejected(client, db, owner_h, make_job, employee, field):
+    j = await make_job()
+    payload = fin_payload(j, materials_out={"Soap": 10.0},
+                          employees_out=[{"user_id": employee.id, "hours": 2, "rate": 20.0}])
+    if field == "money_in":
+        payload["money_in"] = -1.0
+    elif field == "material_cost":
+        payload["materials_out"] = {"Soap": -10.0}
+    else:
+        payload["employees_out"][0][field] = -1
+    r = await client.post("/finances/", json=payload, headers=owner_h)
+    assert r.status_code in (400, 422)
+    assert (await client.get(f"/finances/{j.id}", headers=owner_h)).status_code == 404
+
+
+async def test_zero_amounts_allowed(client, owner_h, make_job, employee):
+    """Zero is fine (a free job, an unpaid helper); only negatives are rejected."""
+    j = await make_job()
+    r = await client.post("/finances/", json=fin_payload(
+        j, money_in=0.0, materials_out={"Leftover soap": 0.0},
+        employees_out=[{"user_id": employee.id, "hours": 0}]), headers=owner_h)
+    assert r.status_code == 200

@@ -13,6 +13,7 @@ from core.security import decode_access_token, verify_password
 from models.notification_read import NotificationRead
 from models.timesheet import Timesheet
 from models.user import User
+from conftest import assert_not_found, business_year, known_bug  # noqa: F401
 
 
 def new_user_payload(**overrides):
@@ -172,7 +173,7 @@ async def test_get_user(client, manager_h, employee):
 
 async def test_get_user_not_found(client, manager_h):
     r = await client.get("/users/9999", headers=manager_h)
-    assert r.status_code == 404
+    assert_not_found(r)
     assert r.json()["detail"] == "User Not Found"
 
 
@@ -242,7 +243,7 @@ async def test_update_user_keeping_own_email_is_fine(client, owner_h, employee):
 
 async def test_update_user_not_found(client, owner_h, employee):
     r = await client.put("/users/9999", json=update_payload(employee), headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 # ---------------------------------------------------------------------------
@@ -262,7 +263,9 @@ async def test_deactivate_employee(client, db, owner_h, employee):
 async def test_deactivate_keeps_timesheet_history(client, db, owner_h, employee, make_shift):
     start = datetime(2026, 3, 2, 8, tzinfo=timezone.utc)
     await make_shift(employee, start, start + timedelta(hours=8), payable_time=480)
-    await client.post(f"/users/{employee.id}/deactivate", headers=owner_h)
+    r = await client.post(f"/users/{employee.id}/deactivate", headers=owner_h)
+    assert r.status_code == 200
+    assert (await reload(db, User, employee.id)).is_active is False
     count = (await db.execute(select(func.count()).select_from(Timesheet)
                               .where(Timesheet.user_id == employee.id))).scalar_one()
     assert count == 1
@@ -292,7 +295,7 @@ async def test_reactivating_an_owner_is_allowed(client, owner_h, owner):
 @pytest.mark.parametrize("action", ["deactivate", "reactivate"])
 async def test_activation_user_not_found(client, owner_h, action):
     r = await client.post(f"/users/9999/{action}", headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 # ---------------------------------------------------------------------------
@@ -339,7 +342,7 @@ async def test_owner_cannot_delete_self(client, db, owner_h, owner):
 async def test_delete_user_not_found(client, owner_h):
     r = await client.post("/users/9999/delete",
                           json={"password": DEFAULT_PASSWORD}, headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 async def test_delete_user_requires_password_field(client, owner_h, employee):
@@ -368,3 +371,43 @@ async def test_user_timesheets_empty(client, manager_h, employee):
     r = await client.get(f"/users/{employee.id}/timesheets", headers=manager_h)
     assert r.status_code == 200
     assert r.json() == []
+
+
+# ---------------------------------------------------------------------------
+# Rules added after review
+# ---------------------------------------------------------------------------
+
+@known_bug("an Owner can edit their own role and leave the business with no Owner")
+async def test_only_owner_cannot_demote_themselves(client, db, owner_h, owner):
+    """Delete and deactivate already protect the Owner; editing the role must too."""
+    r = await client.put(f"/users/{owner.id}",
+                         json=update_payload(owner, permissions="Employee"), headers=owner_h)
+    assert r.status_code == 400
+    assert (await reload(db, User, owner.id)).permissions == "Owner"
+
+
+@known_bug("a blank password is accepted on create")
+async def test_create_user_blank_password_rejected(client, db, owner_h):
+    r = await client.post("/users/", json=new_user_payload(password=""), headers=owner_h)
+    assert r.status_code in (400, 422)
+    count = (await db.execute(select(func.count()).select_from(User)
+                              .where(User.email == "newhire@test.com"))).scalar_one()
+    assert count == 0
+    login = await client.post("/users/login", json={"email": "newhire@test.com", "password": ""})
+    assert login.status_code != 200
+
+
+@known_bug("blank names are accepted")
+@pytest.mark.parametrize("name", ["", "   "])
+async def test_create_user_blank_name_rejected(client, owner_h, name):
+    r = await client.post("/users/", json=new_user_payload(name=name), headers=owner_h)
+    assert r.status_code in (400, 422)
+
+
+@known_bug("blank names are accepted")
+@pytest.mark.parametrize("name", ["", "   "])
+async def test_update_user_blank_name_rejected(client, db, owner_h, employee, name):
+    r = await client.put(f"/users/{employee.id}", json=update_payload(employee, name=name),
+                         headers=owner_h)
+    assert r.status_code in (400, 422)
+    assert (await reload(db, User, employee.id)).name == "Eli Employee"

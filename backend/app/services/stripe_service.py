@@ -25,6 +25,8 @@ from core.stripe_config import STRIPE_SECRET_KEY, STRIPE_ENABLED, FRONTEND_BASE_
 # making any call, so an unconfigured state reports cleanly rather than crashing.
 stripe.api_key = STRIPE_SECRET_KEY
 
+# UNUSED FOR NOW: nothing in the app calls this yet (it is only covered by tests).
+# May be deleted later if it stays unused.
 # A tiny helper the rest of the code can use to check configuration state,
 # mirroring how the email side does it. (Re-exported for convenience.)
 def is_stripe_configured() -> bool:

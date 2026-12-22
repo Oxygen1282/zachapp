@@ -5,6 +5,7 @@ mark paid (job reflection, notification), void, PDF download, and the
 first-view service hook.
 """
 
+import asyncio
 import os
 import secrets
 from datetime import datetime, timezone
@@ -12,7 +13,7 @@ from datetime import datetime, timezone
 import pytest
 from sqlalchemy import func, select
 
-from conftest import SAMPLE_ITEMS, reload
+from conftest import SAMPLE_ITEMS, pdf_text, reload
 from models.invoice import Invoice
 from models.invoice_item import InvoiceItem
 from models.item import Item
@@ -20,8 +21,8 @@ from models.job import Job
 from models.notification import Notification
 from models.tax_location import TaxLocation
 from services.invoice_service import mark_invoice_first_view
+from conftest import assert_not_found, business_year, known_bug  # noqa: F401
 
-YEAR = str(datetime.now(timezone.utc).year)
 
 
 # ---------------------------------------------------------------------------
@@ -127,7 +128,7 @@ async def test_create_invoice_with_no_items(client, owner_h, job):
 
 async def test_create_invoice_job_not_found(client, owner_h, job):
     r = await client.post("/invoices/", json=inv_payload(job, job_id=9999), headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
     assert r.json()["detail"] == "Job does not exist"
 
 
@@ -163,14 +164,16 @@ async def test_list_invoices_most_recently_modified_first(client, owner_h, job):
 
 
 async def test_get_invoice(client, owner_h, job):
+    await create_inv(client, owner_h, job, invoice_title="Other")
     inv = await create_inv(client, owner_h, job)
     r = await client.get(f"/invoices/{inv['id']}", headers=owner_h)
     assert r.status_code == 200 and r.json()["id"] == inv["id"]
+    assert r.json()["invoice_title"] == "Spring wash"
 
 
 async def test_get_invoice_not_found(client, owner_h):
     r = await client.get("/invoices/9999", headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
     assert r.json()["detail"] == "Invoice not found"
 
 
@@ -185,17 +188,22 @@ async def test_update_draft_invoice(client, db, owner_h, job, make_tax):
     r = await client.put(f"/invoices/{inv['id']}",
                          json=inv_payload(job, invoice_title="Revised", due_type="days",
                                           due_days=30, tax_location_id=t.id,
-                                          items=[{"name": "Deck Seal", "unit_price": 300.0,
-                                                  "quantity": 1}]),
+                                          disclaimer="Net 30, thank you",
+                                          items=[{"name": "Deck Seal", "description": "Back deck",
+                                                  "unit_price": 300.0, "quantity": 1}]),
                          headers=owner_h)
     assert r.status_code == 200
     body = r.json()
     assert body["invoice_title"] == "Revised"
     assert body["due_type"] == "days" and body["due_days"] == 30
     assert [i["name"] for i in body["items"]] == ["Deck Seal"]
+    assert body["items"][0]["description"] == "Back deck"
     assert body["total"] == pytest.approx(330.0)
     for i in old_ids:
         assert await reload(db, InvoiceItem, i) is None
+    row = await reload(db, Invoice, inv["id"])
+    assert row.tax_location_id == t.id
+    assert row.disclaimer == "Net 30, thank you"
 
 
 async def test_update_invoice_can_move_to_another_job(client, owner_h, job, make_job):
@@ -219,19 +227,21 @@ async def test_update_locked_invoice_rejected(client, db, owner_h, job, status):
 
 async def test_update_invoice_not_found(client, owner_h, job):
     r = await client.put("/invoices/9999", json=inv_payload(job), headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
+@known_bug("update_invoice never checks the job exists (500)")
 async def test_update_invoice_to_missing_job_gives_404(client, owner_h, job):
-    """EXPECTED TO FAIL until fixed: currently a database error (500)."""
+    """Known bug (see the known_bug mark): currently a database error (500)."""
     inv = await create_inv(client, owner_h, job)
     r = await client.put(f"/invoices/{inv['id']}", json=inv_payload(job, job_id=9999),
                          headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
+@known_bug("autoflush hits the foreign key before the tax check (500)")
 async def test_update_invoice_tax_location_not_found(client, owner_h, job):
-    """EXPECTED TO FAIL until fixed: same autoflush bug as estimates (500)."""
+    """Known bug (see the known_bug mark): same autoflush bug as estimates (500)."""
     inv = await create_inv(client, owner_h, job)
     r = await client.put(f"/invoices/{inv['id']}", json=inv_payload(job, tax_location_id=9999),
                          headers=owner_h)
@@ -253,9 +263,10 @@ async def test_delete_draft_invoice(client, db, owner_h, job):
         assert await reload(db, InvoiceItem, i) is None
 
 
+@known_bug("the non-draft delete guard is commented out")
 @pytest.mark.parametrize("status", ["Sent", "Paid", "Void"])
 async def test_delete_non_draft_invoice_rejected(client, db, owner_h, job, status):
-    """EXPECTED TO FAIL until fixed: only drafts may be deleted."""
+    """Known bug (see the known_bug mark): only drafts may be deleted."""
     inv = await create_inv(client, owner_h, job)
     await set_status(db, inv["id"], status)
     r = await client.delete(f"/invoices/{inv['id']}", headers=owner_h)
@@ -265,35 +276,56 @@ async def test_delete_non_draft_invoice_rejected(client, db, owner_h, job, statu
 
 async def test_delete_invoice_not_found(client, owner_h):
     r = await client.delete("/invoices/9999", headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 # ---------------------------------------------------------------------------
 # Send
 # ---------------------------------------------------------------------------
 
-async def test_send_invoice(client, db, owner_h, job, make_tax, fake_email):
+async def _sent_with_tax(client, owner_h, job, make_tax):
     t = await make_tax(name="Boise City", percentage=6.0)
     inv = await create_inv(client, owner_h, job, tax_location_id=t.id)
-    before = datetime.now(timezone.utc)
+    return inv, await send_inv(client, owner_h, inv["id"])
 
-    body = await send_inv(client, owner_h, inv["id"])
+
+async def test_send_invoice_status_number_and_date(client, db, owner_h, job, make_tax):
+    before = datetime.now(timezone.utc)
+    inv, body = await _sent_with_tax(client, owner_h, job, make_tax)
     assert body["status"] == "Sent"
-    assert body["invoice_number"] == f"{YEAR}001"
+    assert body["invoice_number"] == f"{business_year()}001"
     assert datetime.fromisoformat(body["date_issued"]) >= before.replace(microsecond=0)
+    assert body["email_status"] == "sent"
+    row = await reload(db, Invoice, inv["id"])
+    assert (row.status, row.invoice_number) == ("Sent", f"{business_year()}001")
+
+
+async def test_send_invoice_freezes_tax(client, db, owner_h, job, make_tax):
+    inv, body = await _sent_with_tax(client, owner_h, job, make_tax)
     assert body["tax_name"] == "Boise City"
     assert body["tax_percentage"] == 6.0
+    assert body["tax_amount"] == pytest.approx(15.0)
     assert body["total"] == pytest.approx(265.0)
-    assert body["email_status"] == "sent"
+    row = await reload(db, Invoice, inv["id"])
+    assert (row.tax_name, row.tax_percentage) == ("Boise City", 6.0)
 
+
+async def test_send_invoice_writes_pdf(client, db, owner_h, job, make_tax):
+    inv, _ = await _sent_with_tax(client, owner_h, job, make_tax)
     row = await reload(db, Invoice, inv["id"])
     assert row.pdf_path and os.path.exists(row.pdf_path)
 
+
+async def test_send_invoice_emails_customer_with_pdf(client, db, owner_h, job, make_tax,
+                                                     fake_email):
+    inv, _ = await _sent_with_tax(client, owner_h, job, make_tax)
+    row = await reload(db, Invoice, inv["id"])
     assert len(fake_email.sent) == 1
     mail = fake_email.sent[0]
     assert mail["to"] == "jane@x.com"
-    assert mail["subject"] == f"Invoice from Rad Power Washing (Inv #{YEAR}001)"
-    assert inv["public_token"] in mail["html"]
+    assert mail["subject"] == f"Invoice from Rad Power Washing (Inv #{business_year()}001)"
+    assert (f'href="http://frontend.test/api/public/invoices/{inv["public_token"]}/pay"'
+            in mail["html"])
     assert mail["attachment_bytes"][:4] == b"%PDF"
     assert mail["attachment_filename"] == os.path.basename(row.pdf_path)
 
@@ -309,16 +341,19 @@ async def test_send_invoice_email_failure_reported(client, owner_h, job, fake_em
 async def test_send_numbers_invoices_in_sequence(client, owner_h, job):
     a = await create_inv(client, owner_h, job)
     b = await create_inv(client, owner_h, job)
-    assert (await send_inv(client, owner_h, a["id"]))["invoice_number"] == f"{YEAR}001"
-    assert (await send_inv(client, owner_h, b["id"]))["invoice_number"] == f"{YEAR}002"
+    d = await create_inv(client, owner_h, job)
+    y = business_year()
+    assert (await send_inv(client, owner_h, a["id"]))["invoice_number"] == f"{y}001"
+    assert (await send_inv(client, owner_h, b["id"]))["invoice_number"] == f"{y}002"
+    assert (await send_inv(client, owner_h, d["id"]))["invoice_number"] == f"{y}003"
 
 
 async def test_send_numbering_ignores_previous_years(client, db, owner_h, job):
     db.add(Invoice(job_id=job.id, public_token=secrets.token_urlsafe(16),
-                   invoice_number=f"{int(YEAR) - 1}044", status="Paid"))
+                   invoice_number=f"{int(business_year()) - 1}044", status="Paid"))
     await db.commit()
     inv = await create_inv(client, owner_h, job)
-    assert (await send_inv(client, owner_h, inv["id"]))["invoice_number"] == f"{YEAR}001"
+    assert (await send_inv(client, owner_h, inv["id"]))["invoice_number"] == f"{business_year()}001"
 
 
 async def test_send_uses_live_tax_rate(client, db, owner_h, job, make_tax):
@@ -372,26 +407,30 @@ async def test_send_non_draft_rejected(client, db, owner_h, job, status):
 
 async def test_send_invoice_not_found(client, owner_h):
     r = await client.post("/invoices/9999/send", headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 # ---------------------------------------------------------------------------
 # Resend email
 # ---------------------------------------------------------------------------
 
+@known_bug("resend_invoice_email calls get_invoice_by_id without db (500)")
 async def test_resend_invoice_email(client, owner_h, job, fake_email):
-    """EXPECTED TO FAIL until fixed: get_invoice_by_id is called without db (500)."""
+    """Known bug (see the known_bug mark): get_invoice_by_id is called without db (500)."""
     inv = await sent_invoice(client, owner_h, job)
     r = await client.post(f"/invoices/{inv['id']}/resend-email", headers=owner_h)
     assert r.status_code == 200
     assert r.json()["email_status"] == "sent"
     assert len(fake_email.sent) == 2
     assert fake_email.sent[1]["to"] == "jane@x.com"
+    assert fake_email.sent[1]["subject"] == fake_email.sent[0]["subject"]
     assert fake_email.sent[1]["attachment_bytes"][:4] == b"%PDF"
+    assert r.json()["status"] == "Sent"
 
 
+@known_bug("resend_invoice_email calls get_invoice_by_id without db (500)")
 async def test_resend_invoice_email_failure_reported(client, owner_h, job, fake_email):
-    """EXPECTED TO FAIL until fixed (same bug)."""
+    """Known bug (see the known_bug mark) (same bug)."""
     inv = await sent_invoice(client, owner_h, job)
     fake_email.succeed = False
     r = await client.post(f"/invoices/{inv['id']}/resend-email", headers=owner_h)
@@ -399,15 +438,17 @@ async def test_resend_invoice_email_failure_reported(client, owner_h, job, fake_
     assert r.json()["email_status"] == "failed"
 
 
+@known_bug("resend_invoice_email calls get_invoice_by_id without db (500)")
 async def test_resend_draft_invoice_rejected(client, owner_h, job):
-    """EXPECTED TO FAIL until fixed (same bug: crashes before the status check)."""
+    """Known bug (see the known_bug mark) (same bug: crashes before the status check)."""
     inv = await create_inv(client, owner_h, job)
     r = await client.post(f"/invoices/{inv['id']}/resend-email", headers=owner_h)
     assert r.status_code == 400
 
 
+@known_bug("resend_invoice_email calls get_invoice_by_id without db (500)")
 async def test_resend_client_without_email_rejected(client, db, owner_h, job):
-    """EXPECTED TO FAIL until fixed (same bug)."""
+    """Known bug (see the known_bug mark) (same bug)."""
     inv = await sent_invoice(client, owner_h, job)
     from models.client import Client
     c = await reload(db, Client, job.client_id)
@@ -417,21 +458,22 @@ async def test_resend_client_without_email_rejected(client, db, owner_h, job):
     assert r.status_code == 400
 
 
+@known_bug("resend_invoice_email calls get_invoice_by_id without db (500)")
 async def test_resend_invoice_not_found(client, owner_h):
-    """EXPECTED TO FAIL until fixed (same bug)."""
+    """Known bug (see the known_bug mark) (same bug)."""
     r = await client.post("/invoices/9999/resend-email", headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 # ---------------------------------------------------------------------------
 # Mark paid
 # ---------------------------------------------------------------------------
 
+@pytest.mark.real_pdf
 async def test_mark_paid(client, db, owner_h, job):
     inv = await sent_invoice(client, owner_h, job)
-    pdf_path = (await reload(db, Invoice, inv["id"])).pdf_path
-    with open(pdf_path, "rb") as f:
-        sent_pdf = f.read()
+    sent_text = pdf_text((await reload(db, Invoice, inv["id"])).pdf_path)
+    assert "PAID" not in sent_text
     before = datetime.now(timezone.utc)
 
     r = await client.post(f"/invoices/{inv['id']}/paid", headers=owner_h)
@@ -440,9 +482,10 @@ async def test_mark_paid(client, db, owner_h, job):
     assert body["status"] == "Paid"
     assert datetime.fromisoformat(body["date_paid"]) >= before.replace(microsecond=0)
 
-    row = await reload(db, Invoice, inv["id"])
-    with open(row.pdf_path, "rb") as f:
-        assert f.read() != sent_pdf                 # regenerated with PAID watermark
+    # The customer's PDF is rebuilt with the PAID stamp and the same total.
+    paid_text = pdf_text((await reload(db, Invoice, inv["id"])).pdf_path)
+    assert "PAID" in paid_text
+    assert "Total $250.00" in paid_text
 
 
 async def test_mark_paid_notifies_owner(client, db, owner_h, job):
@@ -453,15 +496,16 @@ async def test_mark_paid_notifies_owner(client, db, owner_h, job):
     assert notes[0].type == "Invoices"
     assert notes[0].audience == "owner"
     assert "Jane Doe" in notes[0].notification_message
-    assert f"#{YEAR}001" in notes[0].notification_message
+    assert f"#{business_year()}001" in notes[0].notification_message
 
 
+@known_bug("notification reads \"Jane Doe's paid\"")
 async def test_mark_paid_notification_wording(client, db, owner_h, job):
-    """EXPECTED TO FAIL until fixed: message reads "Jane Doe's paid the invoice"."""
+    """Known bug (see the known_bug mark): message reads "Jane Doe's paid the invoice"."""
     inv = await sent_invoice(client, owner_h, job)
     await client.post(f"/invoices/{inv['id']}/paid", headers=owner_h)
     note = (await db.execute(select(Notification))).scalars().one()
-    assert note.notification_message == f"Invoice #{YEAR}001: Jane Doe paid the invoice."
+    assert note.notification_message == f"Invoice #{business_year()}001: Jane Doe paid the invoice."
 
 
 async def test_job_becomes_paid_when_all_invoices_paid(client, db, owner_h, job):
@@ -473,6 +517,17 @@ async def test_job_becomes_paid_when_all_invoices_paid(client, db, owner_h, job)
     assert await job_status(db, job.id) == "Paid"
 
 
+async def test_other_jobs_invoices_do_not_affect_paid_status(client, db, owner_h, job,
+                                                             make_job):
+    """Only THIS job's invoices decide whether it is Paid."""
+    other = await make_job(status="Completed", description="other job")
+    await sent_invoice(client, owner_h, other)                # unpaid, other job
+    a = await sent_invoice(client, owner_h, job)
+    await client.post(f"/invoices/{a['id']}/paid", headers=owner_h)
+    assert await job_status(db, job.id) == "Paid"
+    assert await job_status(db, other.id) == "Completed"
+
+
 async def test_draft_invoice_keeps_job_from_becoming_paid(client, db, owner_h, job):
     a = await sent_invoice(client, owner_h, job)
     await create_inv(client, owner_h, job)                    # unsent draft
@@ -480,8 +535,9 @@ async def test_draft_invoice_keeps_job_from_becoming_paid(client, db, owner_h, j
     assert await job_status(db, job.id) == "Completed"
 
 
+@known_bug("Void invoices are counted as unpaid")
 async def test_paid_plus_void_makes_job_paid(client, db, owner_h, job):
-    """EXPECTED TO FAIL until fixed: void invoices are ignored when deciding Paid."""
+    """Known bug (see the known_bug mark): void invoices are ignored when deciding Paid."""
     a = await sent_invoice(client, owner_h, job)
     b = await sent_invoice(client, owner_h, job)
     await client.post(f"/invoices/{b['id']}/void", headers=owner_h)
@@ -489,8 +545,9 @@ async def test_paid_plus_void_makes_job_paid(client, db, owner_h, job):
     assert await job_status(db, job.id) == "Paid"
 
 
+@known_bug("voiding never re-checks the job's Paid status")
 async def test_voiding_last_unpaid_invoice_makes_job_paid(client, db, owner_h, job):
-    """EXPECTED TO FAIL until fixed: void invoices are ignored when deciding Paid."""
+    """Known bug (see the known_bug mark): void invoices are ignored when deciding Paid."""
     a = await sent_invoice(client, owner_h, job)
     b = await sent_invoice(client, owner_h, job)
     await client.post(f"/invoices/{a['id']}/paid", headers=owner_h)
@@ -515,24 +572,24 @@ async def test_mark_paid_wrong_status_rejected(client, db, owner_h, job, status)
 
 async def test_mark_paid_not_found(client, owner_h):
     r = await client.post("/invoices/9999/paid", headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 # ---------------------------------------------------------------------------
 # Void
 # ---------------------------------------------------------------------------
 
+@pytest.mark.real_pdf
 async def test_void_invoice(client, db, owner_h, job):
     inv = await sent_invoice(client, owner_h, job)
-    path = (await reload(db, Invoice, inv["id"])).pdf_path
-    with open(path, "rb") as f:
-        sent_pdf = f.read()
+    assert "VOID" not in pdf_text((await reload(db, Invoice, inv["id"])).pdf_path)
     r = await client.post(f"/invoices/{inv['id']}/void", headers=owner_h)
     assert r.status_code == 200
     assert r.json()["status"] == "Void"
     assert r.json()["date_paid"] is None
-    with open((await reload(db, Invoice, inv["id"])).pdf_path, "rb") as f:
-        assert f.read() != sent_pdf                 # regenerated with VOID watermark
+    void_text = pdf_text((await reload(db, Invoice, inv["id"])).pdf_path)
+    assert "VOID" in void_text
+    assert "PAID" not in void_text
     assert await job_status(db, job.id) == "Completed"
     assert (await db.execute(select(func.count()).select_from(Notification))).scalar_one() == 0
 
@@ -548,7 +605,7 @@ async def test_void_wrong_status_rejected(client, db, owner_h, job, status):
 
 async def test_void_not_found(client, owner_h):
     r = await client.post("/invoices/9999/void", headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 # ---------------------------------------------------------------------------
@@ -567,19 +624,19 @@ async def test_invoice_pdf_download(client, owner_h, job):
 async def test_invoice_pdf_for_draft_is_404(client, owner_h, job):
     inv = await create_inv(client, owner_h, job)
     r = await client.get(f"/invoices/{inv['id']}/pdf", headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 async def test_invoice_pdf_missing_on_disk_is_404(client, db, owner_h, job):
     inv = await sent_invoice(client, owner_h, job)
     os.remove((await reload(db, Invoice, inv["id"])).pdf_path)
     r = await client.get(f"/invoices/{inv['id']}/pdf", headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 async def test_invoice_pdf_not_found(client, owner_h):
     r = await client.get("/invoices/9999/pdf", headers=owner_h)
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 # ---------------------------------------------------------------------------
@@ -587,6 +644,8 @@ async def test_invoice_pdf_not_found(client, owner_h):
 # ---------------------------------------------------------------------------
 
 async def test_mark_invoice_first_view_stamps_and_notifies_once(client, db, owner_h, job):
+    """Kept on purpose: no route calls mark_invoice_first_view yet (a planned
+    'customer opened the invoice' feature). Delete with the helper if dropped."""
     inv = await sent_invoice(client, owner_h, job)
     first = await mark_invoice_first_view(db, inv["id"])
     stamp = first.first_viewed_at
@@ -595,7 +654,7 @@ async def test_mark_invoice_first_view_stamps_and_notifies_once(client, db, owne
     assert again.first_viewed_at == stamp
     notes = (await db.execute(select(Notification))).scalars().all()
     assert [n.notification_message for n in notes] == \
-           [f"Invoice #{YEAR}001: Jane Doe opened the invoice."]
+           [f"Invoice #{business_year()}001: Jane Doe opened the invoice."]
 
 
 async def test_mark_invoice_first_view_not_found(db):
@@ -603,3 +662,61 @@ async def test_mark_invoice_first_view_not_found(db):
     with pytest.raises(HTTPException) as exc:
         await mark_invoice_first_view(db, 9999)
     assert exc.value.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Rules added after review
+# ---------------------------------------------------------------------------
+
+async def test_paying_and_voiding_move_invoice_to_top_of_list(client, owner_h, job):
+    a = await sent_invoice(client, owner_h, job)
+    b = await sent_invoice(client, owner_h, job)
+    await client.post(f"/invoices/{a['id']}/paid", headers=owner_h)
+    assert [i["id"] for i in (await client.get("/invoices/", headers=owner_h)).json()][:2] == \
+        [a["id"], b["id"]]
+    await client.post(f"/invoices/{b['id']}/void", headers=owner_h)
+    assert [i["id"] for i in (await client.get("/invoices/", headers=owner_h)).json()][:2] == \
+        [b["id"], a["id"]]
+
+
+@known_bug("'due in days' is accepted without a number of days")
+@pytest.mark.parametrize("days", [None, 0, -5])
+async def test_due_in_days_needs_a_positive_number(client, db, owner_h, job, days):
+    r = await client.post("/invoices/", json=inv_payload(job, due_type="days", due_days=days),
+                          headers=owner_h)
+    assert r.status_code in (400, 422)
+    assert (await db.execute(select(func.count()).select_from(Invoice))).scalar_one() == 0
+
+
+@known_bug("line items accept blank names, zero/negative quantities and negative prices")
+@pytest.mark.parametrize("bad_item", [
+    {"name": "", "unit_price": 10.0, "quantity": 1},
+    {"name": "   ", "unit_price": 10.0, "quantity": 1},
+    {"name": "Wash", "unit_price": 10.0, "quantity": 0},
+    {"name": "Wash", "unit_price": 10.0, "quantity": -1},
+    {"name": "Wash", "unit_price": -10.0, "quantity": 1},
+], ids=["blank-name", "spaces-name", "zero-qty", "negative-qty", "negative-price"])
+async def test_invoice_rejects_bad_line_items(client, db, owner_h, job, bad_item):
+    r = await client.post("/invoices/", json=inv_payload(job, items=[bad_item]), headers=owner_h)
+    assert r.status_code in (400, 422)
+    assert (await db.execute(select(func.count()).select_from(Invoice))).scalar_one() == 0
+
+
+@known_bug("concurrent sends race on the next number (unique violation -> 500)")
+async def test_three_invoices_sent_at_once_all_get_numbers(client, db, owner_h, job):
+    invs = [await create_inv(client, owner_h, job) for _ in range(3)]
+    results = await asyncio.gather(*[client.post(f"/invoices/{i['id']}/send", headers=owner_h)
+                                     for i in invs])
+    assert [r.status_code for r in results] == [200, 200, 200]
+    numbers = sorted(r.json()["invoice_number"] for r in results)
+    y = business_year()
+    assert numbers == [f"{y}001", f"{y}002", f"{y}003"]
+
+
+@known_bug("sending the same invoice twice at once emails the customer twice")
+async def test_same_invoice_sent_twice_at_once_emails_once(client, db, owner_h, job, fake_email):
+    inv = await create_inv(client, owner_h, job)
+    results = await asyncio.gather(*[client.post(f"/invoices/{inv['id']}/send", headers=owner_h)
+                                     for _ in range(2)])
+    assert sorted(r.status_code for r in results) == [200, 400]
+    assert len(fake_email.sent) == 1

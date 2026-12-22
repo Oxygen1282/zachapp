@@ -6,19 +6,21 @@ invoice paid automatically. Stripe itself is faked; webhook signatures are
 computed exactly the way Stripe does it.
 """
 
+import asyncio
 import time
 from datetime import datetime, timezone
 
 import pytest
 from sqlalchemy import func, select
 
-from conftest import SAMPLE_ITEMS, checkout_completed_event, reload, sign_webhook
+from conftest import (SAMPLE_ITEMS, checkout_completed_event, pdf_text, reload,
+                      sign_webhook)
 from models.invoice import Invoice
 from models.job import Job
 from models.notification import Notification
 from services import stripe_service
+from conftest import assert_not_found, business_year, known_bug  # noqa: F401
 
-YEAR = str(datetime.now(timezone.utc).year)
 WEBHOOK = "/public/invoices/stripe-webhook"
 
 
@@ -72,8 +74,8 @@ async def test_pay_link_redirects_to_stripe_checkout(client, owner_h, job, make_
     assert item["price_data"]["currency"] == "usd"
     assert item["price_data"]["unit_amount"] == 26500
     assert item["price_data"]["product_data"]["name"] == \
-           f"Invoice #{YEAR}001 — Rad Power Washing"
-    assert s["metadata"] == {"invoice_id": str(inv["id"]), "invoice_number": f"{YEAR}001"}
+           f"Invoice #{business_year()}001 — Rad Power Washing"
+    assert s["metadata"] == {"invoice_id": str(inv["id"]), "invoice_number": f"{business_year()}001"}
     assert s["success_url"] == \
            "http://frontend.test/pay/success?session_id={CHECKOUT_SESSION_ID}"
     assert s["cancel_url"] == "http://frontend.test/pay/cancel"
@@ -121,7 +123,7 @@ async def test_pay_link_zero_total_rejected(client, db, owner_h, job, fake_strip
 
 async def test_pay_link_unknown_token(client, fake_stripe):
     r = await client.get("/public/invoices/nope/pay")
-    assert r.status_code == 404
+    assert_not_found(r)
     assert fake_stripe.sessions == []
 
 
@@ -144,8 +146,9 @@ async def test_pay_link_already_paid_redirects_to_friendly_page(client, owner_h,
     assert fake_stripe.sessions == []
 
 
+@known_bug("pay link checks 'VOID' but the status is 'Void'")
 async def test_pay_link_void_invoice_rejected(client, owner_h, job, fake_stripe):
-    """EXPECTED TO FAIL until fixed: the route checks "VOID" but voiding stores
+    """Known bug (see the known_bug mark): the route checks "VOID" but voiding stores
     "Void", so a voided invoice can still be paid."""
     inv = await sent_invoice(client, owner_h, job)
     await client.post(f"/invoices/{inv['id']}/void", headers=owner_h)
@@ -171,6 +174,8 @@ async def test_pay_link_when_stripe_errors(client, owner_h, job, fake_stripe):
 
 
 def test_is_stripe_configured_reflects_config(monkeypatch):
+    """Kept on purpose: nothing calls is_stripe_configured yet. Delete with the
+    helper if it is dropped."""
     assert stripe_service.is_stripe_configured() is False
     monkeypatch.setattr(stripe_service, "STRIPE_ENABLED", True)
     assert stripe_service.is_stripe_configured() is True
@@ -226,7 +231,7 @@ async def test_webhook_ignores_sessions_without_invoice_id(client, db, owner_h, 
     assert (await reload(db, Invoice, inv["id"])).status == "Sent"
 
 
-@pytest.mark.parametrize("status", ["Draft", "Void"])
+@pytest.mark.parametrize("status", ["Draft"])
 async def test_webhook_ignores_invoices_that_are_not_sent(client, db, owner_h, job, status):
     inv = await sent_invoice(client, owner_h, job)
     await set_invoice(db, inv["id"], status=status)
@@ -236,8 +241,9 @@ async def test_webhook_ignores_invoices_that_are_not_sent(client, db, owner_h, j
     assert await notification_count(db) == 0
 
 
+@known_bug("webhook returns 404 for unknown invoices, so Stripe retries")
 async def test_webhook_unknown_invoice_is_acknowledged(client, db):
-    """EXPECTED TO FAIL until fixed: unknown invoice ids must get a 200 so Stripe
+    """Known bug (see the known_bug mark): unknown invoice ids must get a 200 so Stripe
     stops retrying (currently 404)."""
     r = await post_webhook(client, checkout_completed_event(9999))
     assert r.status_code == 200
@@ -286,3 +292,66 @@ async def test_webhook_when_secret_not_configured(client, db, owner_h, job, monk
     r = await post_webhook(client, checkout_completed_event(inv["id"]))
     assert r.status_code == 503
     assert (await reload(db, Invoice, inv["id"])).status == "Sent"
+
+
+# ---------------------------------------------------------------------------
+# Rules added after review
+# ---------------------------------------------------------------------------
+
+@known_bug("totals aren't rounded to cents: the PDF shows $57.65 but Stripe charges $57.64")
+@pytest.mark.real_pdf
+async def test_stripe_charge_matches_pdf_total(client, db, owner_h, job, make_tax, fake_stripe):
+    """$54.00 at 6.75% tax = $3.645 tax. Money is rounded to the cent once
+    (half up -> $3.65, total $57.65) and the same figure is stored, printed on
+    the PDF and charged."""
+    t = await make_tax(name="Akron", percentage=6.75)
+    inv = await sent_invoice(client, owner_h, job, tax_location_id=t.id,
+                             items=[{"name": "Driveway", "unit_price": 54.0, "quantity": 1}])
+    row = await reload(db, Invoice, inv["id"])
+    assert row.tax_amount == 3.65
+    assert row.total == 57.65
+    assert "Total $57.65" in pdf_text(row.pdf_path)
+    await client.get(f"/public/invoices/{inv['public_token']}/pay")
+    assert fake_stripe.sessions[0]["line_items"][0]["price_data"]["unit_amount"] == 5765
+
+
+@known_bug("checkout doesn't restrict payment methods to cards")
+async def test_checkout_accepts_cards_only(client, owner_h, job, fake_stripe):
+    """Agreed: cards only. Delayed methods (ACH) would need the
+    async_payment_succeeded webhook, which the app doesn't handle."""
+    inv = await sent_invoice(client, owner_h, job)
+    await client.get(f"/public/invoices/{inv['public_token']}/pay")
+    assert fake_stripe.sessions[0].get("payment_method_types") == ["card"]
+
+
+@known_bug("simultaneous duplicate deliveries each notify the owner")
+async def test_simultaneous_duplicate_deliveries_notify_once(client, db, owner_h, job):
+    inv = await sent_invoice(client, owner_h, job)
+    event = checkout_completed_event(inv["id"])
+    results = await asyncio.gather(*[post_webhook(client, event) for _ in range(3)])
+    assert [r.status_code for r in results] == [200, 200, 200]
+    assert (await reload(db, Invoice, inv["id"])).status == "Paid"
+    assert await notification_count(db) == 1
+
+
+@known_bug("a payment for a voided invoice is ignored and nobody is told")
+async def test_payment_for_voided_invoice_notifies_owner(client, db, owner_h, job):
+    """Agreed: the invoice stays Void (you refund or un-void by hand), but the
+    Owner must be told the money arrived."""
+    inv = await sent_invoice(client, owner_h, job)
+    await client.post(f"/invoices/{inv['id']}/void", headers=owner_h)
+    r = await post_webhook(client, checkout_completed_event(inv["id"]))
+    assert r.status_code == 200
+    assert (await reload(db, Invoice, inv["id"])).status == "Void"
+    notes = (await db.execute(select(Notification))).scalars().all()
+    assert len(notes) == 1
+    assert notes[0].audience == "owner"
+    assert f"{business_year()}001" in notes[0].notification_message
+
+
+async def test_stripe_payment_moves_invoice_to_top_of_list(client, owner_h, job):
+    a = await sent_invoice(client, owner_h, job)
+    b = await sent_invoice(client, owner_h, job)
+    await post_webhook(client, checkout_completed_event(a["id"]))
+    ids = [i["id"] for i in (await client.get("/invoices/", headers=owner_h)).json()]
+    assert ids == [a["id"], b["id"]]

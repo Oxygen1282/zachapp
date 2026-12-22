@@ -9,11 +9,20 @@ from datetime import datetime, timezone
 import pytest
 from sqlalchemy import func, select
 
-from conftest import SAMPLE_ITEMS, reload
+from conftest import SAMPLE_ITEMS, pdf_text, reload
 from models.estimate import Estimate
 from models.notification import Notification
+from conftest import assert_not_found, business_year, known_bug  # noqa: F401
 
-YEAR = str(datetime.now(timezone.utc).year)
+
+
+# Exactly what the customer page may receive (EstimatePublicRead today).
+PUBLIC_ESTIMATE_FIELDS = {
+    "estimate_number", "status", "client_name", "address", "estimate_title", "disclaimer",
+    "date_sent", "signature", "signed_date", "tax_name", "tax_percentage", "email_status",
+    "subtotal", "tax_amount", "total", "items",
+}
+PUBLIC_ITEM_FIELDS = {"id", "name", "description", "unit_price", "quantity", "line_total"}
 
 
 async def sent_estimate(client, owner_h, make_client, name="Jane Doe", **overrides):
@@ -60,17 +69,18 @@ async def test_public_view_shows_customer_fields_only(client, owner_h, make_clie
     assert r.status_code == 200
     body = r.json()
     assert body["client_name"] == "Jane Doe"
-    assert body["estimate_number"] == f"{YEAR}001"
+    assert body["estimate_number"] == f"{business_year()}001"
     assert body["status"] == "Awaiting Response"
     assert body["address"] == e["address"]
     assert body["estimate_title"] == "Spring wash"
     assert body["disclaimer"] == "Valid 30 days"
     assert body["total"] == pytest.approx(250.0)
     assert len(body["items"]) == 2
-    # Internal fields must never reach the public page.
-    for internal in ("id", "client_id", "job_id", "public_token", "pdf_path",
-                     "change_request", "is_archived", "tax_location_id"):
-        assert internal not in body
+    # Allow-list, not a block-list: ANY field not listed here reaching the public
+    # page (client email, internal IDs, pdf path, archive flag...) fails the test.
+    assert set(body) == PUBLIC_ESTIMATE_FIELDS
+    for item in body["items"]:
+        assert set(item) == PUBLIC_ITEM_FIELDS
 
 
 async def test_first_view_stamps_and_notifies_once(client, db, owner_h, make_client):
@@ -92,7 +102,7 @@ async def test_first_view_stamps_and_notifies_once(client, db, owner_h, make_cli
 
 async def test_public_view_unknown_token(client):
     r = await client.get("/public/estimates/does-not-exist")
-    assert r.status_code == 404
+    assert_not_found(r)
     assert r.json()["detail"] == "Estimate not found"
 
 
@@ -100,15 +110,16 @@ async def test_public_view_archived_estimate_is_hidden(client, db, owner_h, make
     e = await sent_estimate(client, owner_h, make_client)
     await client.post(f"/estimates/{e['id']}/toggle-archive", headers=owner_h)
     r = await client.get(f"/public/estimates/{e['public_token']}")
-    assert r.status_code == 404
+    assert_not_found(r)
     assert await notifications(db) == []
 
 
+@known_bug("drafts are viewable through their public link")
 async def test_public_view_of_draft_is_404(client, db, owner_h, make_client):
-    """EXPECTED TO FAIL until fixed: drafts must not be reachable by link."""
+    """Known bug (see the known_bug mark): drafts must not be reachable by link."""
     e = await draft_estimate(client, owner_h, make_client)
     r = await client.get(f"/public/estimates/{e['public_token']}")
-    assert r.status_code == 404
+    assert_not_found(r)
     assert (await reload(db, Estimate, e["id"])).first_viewed_at is None
 
 
@@ -135,19 +146,25 @@ async def test_approve_estimate(client, db, owner_h, make_client):
     assert [n.notification_message for n in notes] == ["Est #001: Jane Doe approved the estimate."]
 
 
+@known_bug("approving does not rebuild the PDF")
+@pytest.mark.real_pdf
 async def test_approve_regenerates_pdf_with_approval(client, db, owner_h, make_client):
-    """EXPECTED TO FAIL until fixed: the PDF must be rebuilt with the APPROVED
-    watermark and signature when the customer approves."""
-    e = await sent_estimate(client, owner_h, make_client)
-    path = (await reload(db, Estimate, e["id"])).pdf_path
-    with open(path, "rb") as f:
-        before = f.read()
-    await client.post(f"/public/estimates/{e['public_token']}/approve",
-                      json={"signature": "Jane Doe"})
-    new_path = (await reload(db, Estimate, e["id"])).pdf_path
-    with open(new_path, "rb") as f:
-        after = f.read()
-    assert after != before
+    """The customer's PDF must show the APPROVED stamp and the signer's name once
+    they approve. The signer is deliberately NOT the client's name, so a PDF
+    missing the signature can't pass by matching the recipient line."""
+    e = await sent_estimate(client, owner_h, make_client, name="Jane Doe")
+    before = pdf_text((await reload(db, Estimate, e["id"])).pdf_path)
+    assert "Pat Signer" not in before
+    assert "APPROVED" not in before
+
+    r = await client.post(f"/public/estimates/{e['public_token']}/approve",
+                          json={"signature": "Pat Signer"})
+    assert r.status_code == 200
+    after = pdf_text((await reload(db, Estimate, e["id"])).pdf_path)
+    assert "Pat Signer" in after
+    # The stamp itself, not just the "APPROVED & SIGNED" label of the signature block.
+    assert "APPROVED" in after.replace("APPROVED & SIGNED", "")
+    assert "Total $250.00" in after
 
 
 @pytest.mark.parametrize("signature", ["", "   "])
@@ -183,12 +200,12 @@ async def test_approve_archived_is_404(client, owner_h, make_client):
     await client.post(f"/estimates/{e['id']}/toggle-archive", headers=owner_h)
     r = await client.post(f"/public/estimates/{e['public_token']}/approve",
                           json={"signature": "Jane"})
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 async def test_approve_unknown_token(client):
     r = await client.post("/public/estimates/nope/approve", json={"signature": "Jane"})
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 async def test_approve_missing_body(client, owner_h, make_client):
@@ -264,7 +281,7 @@ async def test_request_changes_only_when_awaiting_response(client, db, owner_h, 
 async def test_request_changes_unknown_token(client):
     r = await client.post("/public/estimates/nope/request-changes",
                           json={"change_request": "x"})
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 # ---------------------------------------------------------------------------
@@ -282,14 +299,14 @@ async def test_public_pdf(client, owner_h, make_client):
 async def test_public_pdf_draft_is_404(client, owner_h, make_client):
     e = await draft_estimate(client, owner_h, make_client)
     r = await client.get(f"/public/estimates/{e['public_token']}/pdf")
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 async def test_public_pdf_archived_is_404(client, owner_h, make_client):
     e = await sent_estimate(client, owner_h, make_client)
     await client.post(f"/estimates/{e['id']}/toggle-archive", headers=owner_h)
     r = await client.get(f"/public/estimates/{e['public_token']}/pdf")
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 async def test_public_pdf_missing_file_is_404(client, db, owner_h, make_client):
@@ -297,9 +314,9 @@ async def test_public_pdf_missing_file_is_404(client, db, owner_h, make_client):
     e = await sent_estimate(client, owner_h, make_client)
     os.remove((await reload(db, Estimate, e["id"])).pdf_path)
     r = await client.get(f"/public/estimates/{e['public_token']}/pdf")
-    assert r.status_code == 404
+    assert_not_found(r)
 
 
 async def test_public_pdf_unknown_token(client):
     r = await client.get("/public/estimates/nope/pdf")
-    assert r.status_code == 404
+    assert_not_found(r)

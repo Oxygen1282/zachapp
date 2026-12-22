@@ -4,6 +4,7 @@ require_content_manager / require_owner guards, and a full route-by-route
 permission matrix (who may call what).
 """
 
+import re
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -21,7 +22,8 @@ from core.security import (
     is_owner,
     verify_password,
 )
-from conftest import auth_header
+from conftest import app, auth_header
+from conftest import assert_not_found, business_year, known_bug  # noqa: F401
 
 
 # ---------------------------------------------------------------------------
@@ -180,8 +182,9 @@ async def test_guards_use_current_database_role_not_token_role(client, db, emplo
     assert (await client.get("/finances/", headers=headers)).status_code == 200
 
 
+@known_bug("get_current_user never checks is_active")
 async def test_deactivated_user_with_live_token_is_rejected(client, db, employee):
-    """EXPECTED TO FAIL until fixed: deactivation must take effect immediately."""
+    """Known bug (see the known_bug mark): deactivation must take effect immediately."""
     headers = auth_header(employee)
     employee.is_active = False
     await db.commit()
@@ -286,9 +289,50 @@ ROUTES = [
 _ids = [f"{m} {p}" for m, p, _ in ROUTES]
 
 
-@pytest.mark.parametrize("method, path, level", ROUTES, ids=_ids)
-async def test_every_protected_route_requires_login(client, method, path, level):
-    r = await client.request(method, path)
+# The 8 routes that are meant to work without logging in.
+PUBLIC_ROUTES = {
+    ("GET", "/"),
+    ("POST", "/users/login"),
+    ("GET", "/public/estimates/{token}"),
+    ("POST", "/public/estimates/{token}/approve"),
+    ("POST", "/public/estimates/{token}/request-changes"),
+    ("GET", "/public/estimates/{token}/pdf"),
+    ("GET", "/public/invoices/{token}/pay"),
+    ("POST", "/public/invoices/stripe-webhook"),
+}
+
+_HTTP = {"get", "post", "put", "delete", "patch"}
+
+
+def _app_routes():
+    """Every (METHOD, path-template) the running app actually serves."""
+    return sorted((m.upper(), path) for path, ops in app.openapi()["paths"].items()
+                  for m in ops if m in _HTTP)
+
+
+def _shape(path):
+    """/jobs/{job_id} and /jobs/999 both become /jobs/{}."""
+    return re.sub(r"/(\{\w+\}|999)(?=/|$)", "/{}", path)
+
+
+APP_ROUTES = _app_routes()
+APP_PROTECTED = [r for r in APP_ROUTES if r not in PUBLIC_ROUTES]
+
+
+def test_route_matrix_lists_every_app_route():
+    """The role matrix below is typed by hand. If someone adds a route and
+    forgets to list it here, its role rules would go untested. This compares
+    the hand list (plus the public routes) with the app's real route table."""
+    listed = {(m, _shape(p)) for m, p, _ in ROUTES} | {(m, _shape(p)) for m, p in PUBLIC_ROUTES}
+    served = {(m, _shape(p)) for m, p in APP_ROUTES}
+    assert served - listed == set(), "routes missing from ROUTES/PUBLIC_ROUTES"
+    assert listed - served == set(), "listed routes the app doesn't serve"
+
+
+@pytest.mark.parametrize("method, path", APP_PROTECTED, ids=[f"{m} {p}" for m, p in APP_PROTECTED])
+async def test_every_protected_route_requires_login(client, method, path):
+    """Built from the app itself, so a brand-new route without a guard fails here."""
+    r = await client.request(method, re.sub(r"\{\w+\}", "999", path))
     assert r.status_code == 401
 
 
@@ -316,6 +360,7 @@ async def test_manager_passes_the_guard_on_manager_and_user_routes(
         client, manager_h, method, path, level):
     r = await client.request(method, path, headers=manager_h)
     assert r.status_code not in (401, 403)
+    assert r.status_code < 500, r.text
 
 
 @pytest.mark.parametrize("method, path, level",
@@ -326,25 +371,50 @@ async def test_employee_passes_the_guard_on_user_routes(
         client, employee_h, method, path, level):
     r = await client.request(method, path, headers=employee_h)
     assert r.status_code not in (401, 403)
+    assert r.status_code < 500, r.text
 
 
-@pytest.mark.parametrize("method, path, level",
-                         [r for r in ROUTES if "clock-in" not in r[1]],
-                         ids=[i for i, r in zip(_ids, ROUTES) if "clock-in" not in r[1]])
+_OWNER_CASES = [
+    pytest.param(m, p, lvl, id=f"{m} {p}",
+                 marks=[known_bug("resend_invoice_email calls get_invoice_by_id without db (500)")]
+                 if p == "/invoices/999/resend-email" else [])
+    for m, p, lvl in ROUTES if "clock-in" not in p
+]
+
+
+@pytest.mark.parametrize("method, path, level", _OWNER_CASES)
 async def test_owner_passes_every_guard(client, owner_h, method, path, level):
     r = await client.request(method, path, headers=owner_h)
     assert r.status_code not in (401, 403)
+    assert r.status_code < 500, r.text
 
 
-@pytest.mark.parametrize("method, path", [
-    ("GET", "/"),
-    ("GET", "/public/estimates/no-such-token"),
-    ("POST", "/public/estimates/no-such-token/approve"),
-    ("POST", "/public/estimates/no-such-token/request-changes"),
-    ("GET", "/public/estimates/no-such-token/pdf"),
-    ("GET", "/public/invoices/no-such-token/pay"),
-    ("POST", "/users/login"),
-])
-async def test_public_routes_do_not_require_login(client, method, path):
-    r = await client.request(method, path)
-    assert r.status_code != 401
+# Each public route is called anonymously and must give the exact answer its
+# handler gives. A renamed/removed route would give FastAPI's own 404 or 405.
+PUBLIC_CASES = [
+    ("GET", "/", None, 200, None),
+    ("POST", "/users/login", {"email": "nobody@test.com", "password": "x"}, 401,
+     "Invalid email or password"),
+    ("GET", "/public/estimates/no-such-token", None, 404, "Estimate not found"),
+    ("POST", "/public/estimates/no-such-token/approve", {"signature": "Jane"}, 404,
+     "Estimate not found"),
+    ("POST", "/public/estimates/no-such-token/request-changes", {"change_request": "x"}, 404,
+     "Estimate not found"),
+    ("GET", "/public/estimates/no-such-token/pdf", None, 404, "Estimate not found"),
+    ("GET", "/public/invoices/no-such-token/pay", None, 404, "Invoice not found"),
+    ("POST", "/public/invoices/stripe-webhook", {}, 400, None),
+]
+
+
+def test_public_cases_cover_every_public_route():
+    assert {(m, _shape(p)) for m, p, *_ in PUBLIC_CASES} == \
+        {(m, _shape(p.replace("{token}", "no-such-token"))) for m, p in PUBLIC_ROUTES}
+
+
+@pytest.mark.parametrize("method, path, body, status, detail", PUBLIC_CASES,
+                         ids=[f"{c[0]} {c[1]}" for c in PUBLIC_CASES])
+async def test_public_routes_do_not_require_login(client, method, path, body, status, detail):
+    r = await client.request(method, path, json=body)
+    assert r.status_code == status, r.text
+    if detail is not None:
+        assert r.json()["detail"] == detail
