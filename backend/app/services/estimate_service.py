@@ -631,6 +631,13 @@ async def approve_estimate(db: AsyncSession, estimate: Estimate, signature: str)
 
     estimate.last_modified = datetime.now(timezone.utc)
 
+    # Rebuild the PDF so it reflects the approval — the APPROVED watermark and
+    # the signature block both key off the now-updated status/signature.
+    client_result = await db.execute(select(Client).where(Client.id == estimate.client_id))
+    client = client_result.scalar_one_or_none()
+    client_name = client.name if client is not None else ""
+    estimate.pdf_path = generate_estimate_pdf(estimate, client_name, estimate.address)
+
     await notify_estimate_approved(db, estimate)
 
     await db.commit()
@@ -684,10 +691,11 @@ async def get_estimate_by_token(db: AsyncSession, token: str) -> Estimate:
     )
     estimate = result.scalar_one_or_none()
 
-    # Not found, OR archived -> 404. We deliberately don't distinguish the two:
-    # an archived estimate should look identical to a nonexistent one to the
-    # customer (no information leak about whether it ever existed).
-    if estimate is None or estimate.is_archived:
+    # Not found, archived, OR still a draft -> 404. We deliberately don't
+    # distinguish them: a draft hasn't been sent to the customer and an archived
+    # estimate is withdrawn, so a public link to either must look identical to a
+    # nonexistent one (no information leak about whether it ever existed).
+    if estimate is None or estimate.is_archived or estimate.status == "Draft":
         raise HTTPException(
             status_code=404,
             detail="Estimate not found"

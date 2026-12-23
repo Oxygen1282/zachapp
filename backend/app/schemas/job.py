@@ -1,6 +1,19 @@
 from pydantic import BaseModel
 from typing import Literal
 
+# The agreed job-status lifecycle values. Status is no longer free text — any
+# value outside this set is rejected with a 422 at the API boundary.
+JobStatus = Literal[
+    "New (No Estimates)",
+    "Estimate Drafted",
+    "Estimate Sent",
+    "Scheduled",
+    "In Progress",
+    "Completed",
+    "Paid",
+    "Canceled",
+]
+
 class JobBase(BaseModel):
     description: str | None = None 
     status: str | None = None

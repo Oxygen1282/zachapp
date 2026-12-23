@@ -124,9 +124,7 @@ async def test_public_view_archived_estimate_is_hidden(client, db, owner_h, make
     assert await notifications(db) == []
 
 
-@known_bug("drafts are viewable through their public link")
 async def test_public_view_of_draft_is_404(client, db, owner_h, make_client):
-    """Known bug (see the known_bug mark): drafts must not be reachable by link."""
     e = await draft_estimate(client, owner_h, make_client)
     r = await client.get(f"/public/estimates/{e['public_token']}")
     assert_not_found(r)
@@ -156,12 +154,8 @@ async def test_approve_estimate(client, db, owner_h, make_client):
     assert [n.notification_message for n in notes] == ["Est #001: Jane Doe approved the estimate."]
 
 
-@known_bug("approving does not rebuild the PDF")
 @pytest.mark.real_pdf
 async def test_approve_regenerates_pdf_with_approval(client, db, owner_h, make_client):
-    """The customer's PDF must show the APPROVED stamp and the signer's name once
-    they approve. The signer is deliberately NOT the client's name, so a PDF
-    missing the signature can't pass by matching the recipient line."""
     e = await sent_estimate(client, owner_h, make_client, name="Jane Doe")
     before = pdf_text((await reload(db, Estimate, e["id"])).pdf_path)
     assert "Pat Signer" not in before

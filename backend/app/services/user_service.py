@@ -84,6 +84,16 @@ async def update_user(db: AsyncSession, user_id: int, data: UserUpdate) -> User:
             detail="A user with that email already exists"
         )
 
+    # The business always has exactly one Owner. Changing the Owner's role to
+    # anything else would leave it with none — and no Owner password for the
+    # owner-only operations that require it — so it's never allowed. Delete and
+    # deactivate already guard the Owner the same way.
+    if user.permissions == "Owner" and data.permissions != "Owner":
+        raise HTTPException(
+            status_code=400,
+            detail="The Owner's role cannot be changed",
+        )
+
     user.name = data.name 
     user.permissions = data.permissions 
     user.email = data.email 

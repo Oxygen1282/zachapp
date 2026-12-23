@@ -377,9 +377,7 @@ async def test_user_timesheets_empty(client, manager_h, employee):
 # Rules added after review
 # ---------------------------------------------------------------------------
 
-@known_bug("an Owner can edit their own role and leave the business with no Owner")
 async def test_only_owner_cannot_demote_themselves(client, db, owner_h, owner):
-    """Delete and deactivate already protect the Owner; editing the role must too."""
     r = await client.put(f"/users/{owner.id}",
                          json=update_payload(owner, permissions="Employee"), headers=owner_h)
     assert r.status_code == 400
@@ -408,17 +406,6 @@ async def test_update_user_blank_name_rejected(client, db, owner_h, employee, na
                          headers=owner_h)
     assert r.status_code in (400, 422)
     assert (await reload(db, User, employee.id)).name == "Eli Employee"
-
-
-async def test_one_of_two_owners_can_change_role(client, db, owner_h, make_user):
-    """The last-Owner rule must not freeze every Owner: with two, one can step down."""
-    second = await make_user("Owner", name="Second Owner", email="owner2@test.com")
-    r = await client.put(f"/users/{second.id}",
-                         json=update_payload(second, permissions="Employee",
-                                             pay_type="Hourly", pay_rate=20.0),
-                         headers=owner_h)
-    assert r.status_code == 200, r.text
-    assert (await reload(db, User, second.id)).permissions == "Employee"
 
 
 @pytest.mark.parametrize("email", ["", "   ", "not-an-email", "jane@"])

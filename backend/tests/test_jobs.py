@@ -65,9 +65,7 @@ async def test_create_job_address_without_line2(client, manager_h, make_client):
     assert r.json()["address"] == "9 Oak Ave, Meridian, ID 83642"
 
 
-@known_bug("default status is still 'New'")
 async def test_create_job_default_status_is_new_no_estimates(client, manager_h, make_client):
-    """Known bug (see the known_bug mark): agreed default is 'New (No Estimates)'."""
     c = await make_client()
     r = await client.post("/jobs/", json=job_payload(c), headers=manager_h)
     assert r.status_code == 200
@@ -242,9 +240,7 @@ async def test_update_job_not_found(client, manager_h):
     assert_not_found(r)
 
 
-@known_bug("an edit without a status resets it to 'New'")
 async def test_update_job_without_status_keeps_current_status(client, db, manager_h, make_job):
-    """Known bug (see the known_bug mark): a missing status means 'leave it alone'."""
     j = await make_job(status="Scheduled")
     r = await client.put(f"/jobs/{j.id}",
                          json={"description": "x", "job_type": "Rad Power Washing"},
@@ -268,10 +264,8 @@ async def test_every_listed_status_is_accepted(client, manager_h, make_job, stat
     assert r.json()["status"] == status
 
 
-@known_bug("job status is free text")
 @pytest.mark.parametrize("status", ["banana", "Shceduled", "New", "No Estimates", "paid"])
 async def test_unknown_status_rejected_on_update(client, db, manager_h, make_job, status):
-    """Known bug (see the known_bug mark): only the agreed status list is allowed."""
     j = await make_job(status="Scheduled")
     r = await client.put(f"/jobs/{j.id}",
                          json={"description": "x", "status": status,
@@ -281,10 +275,8 @@ async def test_unknown_status_rejected_on_update(client, db, manager_h, make_job
     assert (await reload(db, Job, j.id)).status == "Scheduled"
 
 
-@known_bug("job status is free text")
 @pytest.mark.parametrize("status", ["banana", "New"])
 async def test_unknown_status_rejected_on_create(client, db, manager_h, make_client, status):
-    """Known bug (see the known_bug mark): only the agreed status list is allowed."""
     c = await make_client()
     r = await client.post("/jobs/", json=job_payload(c, status=status), headers=manager_h)
     assert r.status_code == 422
