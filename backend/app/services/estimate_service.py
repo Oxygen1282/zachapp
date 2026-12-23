@@ -451,6 +451,12 @@ async def delete_estimate(db: AsyncSession, estimate_id: int, owner: User, data:
 # left intact — it stays as a reference until the customer submits a new one.
 async def send_estimate(db: AsyncSession, estimate_id: int) -> Estimate:
 
+    # Serialize concurrent sends of the same estimate: take a row lock up front
+    # so two simultaneous sends can't both pass the Draft guard and email the
+    # customer twice. The loser blocks here, then sees the already-sent status
+    # below and is rejected — having done no work and sent no email.
+    await db.execute(select(Estimate.id).where(Estimate.id == estimate_id).with_for_update())
+
     estimate = await get_estimate_by_id(db, estimate_id)
 
     # ----- Guards ------
@@ -601,6 +607,12 @@ async def resend_estimate_email(db: AsyncSession, estimate_id: int) -> Estimate:
 # acted on. Records the signature + signed date and flips to "Approved".
 async def approve_estimate(db: AsyncSession, estimate: Estimate, signature: str) -> Estimate:
 
+    # Serialize concurrent approvals (a double-clicked Approve): re-read the
+    # status under a row lock, so only the first approval flips it out of
+    # "Awaiting Response" and notifies the owner; a duplicate sees "Approved"
+    # and is rejected with 400 — the owner is notified exactly once.
+    await db.refresh(estimate, attribute_names=["status"], with_for_update=True)
+
     if estimate.status != "Awaiting Response":
         raise HTTPException(
             status_code=400,
@@ -686,6 +698,11 @@ async def get_estimate_by_token(db: AsyncSession, token: str) -> Estimate:
 # Mark first-view (for the future notifications center). Stamps first_viewed_at
 # ONLY if it's currently null — captures the first open, never overwrites.
 async def mark_first_view(db: AsyncSession, estimate: Estimate) -> None:
+
+    # Serialize concurrent first views: re-read first_viewed_at under a row lock
+    # so only the first view stamps it and notifies the owner; simultaneous
+    # views see it already set and skip — the owner is notified exactly once.
+    await db.refresh(estimate, attribute_names=["first_viewed_at"], with_for_update=True)
     if estimate.first_viewed_at is None:
         estimate.first_viewed_at = datetime.now(timezone.utc)
         await notify_estimate_first_view(db, estimate)

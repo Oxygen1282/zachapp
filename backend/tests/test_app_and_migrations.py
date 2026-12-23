@@ -191,12 +191,7 @@ def test_latest_migration_runs_on_a_populated_database(test_database, monkeypatc
         maint.dispose()
 
 
-@known_bug("migrations 0a79b5e7a5f4 and b2571d601275 drop an unnamed constraint in downgrade",
-           raises=CompileError)
 def test_migrations_downgrade_and_upgrade_cleanly(test_database, monkeypatch):
-    """Every migration's downgrade works, and the chain can be rebuilt from zero.
-    Known bug (see the known_bug mark): 0a79b5e7a5f4 and b2571d601275 call
-    op.drop_constraint(None, ...) in downgrade, which Postgres can't run."""
     from alembic import command
 
     scratch = "zachapp_migration_check"

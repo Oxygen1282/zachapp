@@ -20,11 +20,10 @@ from conftest import assert_not_found, business_year, known_bug, racy_known_bug 
 # Exactly what the customer page may receive (EstimatePublicRead today).
 PUBLIC_ESTIMATE_FIELDS = {
     "estimate_number", "status", "client_name", "address", "estimate_title", "disclaimer",
-    "date_sent", "signature", "signed_date", "tax_name", "tax_percentage",
+    "date_sent", "signature", "signed_date", "change_request", "tax_name", "tax_percentage",
     "subtotal", "tax_amount", "total", "items",
 }
-# If the customer page gets a change_request field (it is mentioned in a code
-# comment but doesn't exist yet), add it to the set above.
+
 PUBLIC_ITEM_FIELDS = {"id", "name", "description", "unit_price", "quantity", "line_total"}
 
 
@@ -337,7 +336,6 @@ async def test_public_pdf_unknown_token(client):
 # Two requests at once (racy_known_bug: they don't always collide)
 # ---------------------------------------------------------------------------
 
-@racy_known_bug("a double-clicked Approve notifies the Owner twice")
 async def test_double_clicked_approve_notifies_once(client, db, owner_h, make_client):
     e = await sent_estimate(client, owner_h, make_client)
     results = await asyncio.gather(*[
@@ -348,7 +346,6 @@ async def test_double_clicked_approve_notifies_once(client, db, owner_h, make_cl
     assert len(await notifications(db)) == 1
 
 
-@racy_known_bug("simultaneous first views each notify the Owner")
 async def test_three_first_views_at_once_notify_once(client, db, owner_h, make_client):
     e = await sent_estimate(client, owner_h, make_client)
     results = await asyncio.gather(*[client.get(f"/public/estimates/{e['public_token']}")

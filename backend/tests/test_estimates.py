@@ -990,7 +990,6 @@ async def test_three_estimates_sent_at_once_all_get_numbers(client, owner_h, mak
         [f"{y}001", f"{y}002", f"{y}003"]
 
 
-@racy_known_bug("sending the same estimate twice at once emails the customer twice")
 async def test_same_estimate_sent_twice_at_once_emails_once(client, owner_h, make_client,
                                                             fake_email):
     c = await make_client()

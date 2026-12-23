@@ -308,16 +308,12 @@ async def test_stripe_charge_matches_pdf_total(client, db, owner_h, job, make_ta
     assert fake_stripe.sessions[0]["line_items"][0]["price_data"]["unit_amount"] == 5765
 
 
-@known_bug("checkout doesn't restrict payment methods to cards")
 async def test_checkout_accepts_cards_only(client, owner_h, job, fake_stripe):
-    """Agreed: cards only. Delayed methods (ACH) would need the
-    async_payment_succeeded webhook, which the app doesn't handle."""
     inv = await sent_invoice(client, owner_h, job)
     await client.get(f"/public/invoices/{inv['public_token']}/pay")
     assert fake_stripe.sessions[0].get("payment_method_types") == ["card"]
 
 
-@racy_known_bug("simultaneous duplicate deliveries each notify the owner")
 async def test_simultaneous_duplicate_deliveries_notify_once(client, db, owner_h, job):
     inv = await sent_invoice(client, owner_h, job)
     event = checkout_completed_event(inv["id"])
@@ -327,10 +323,7 @@ async def test_simultaneous_duplicate_deliveries_notify_once(client, db, owner_h
     assert await notification_count(db) == 1
 
 
-@known_bug("a payment for a voided invoice is ignored and nobody is told")
 async def test_payment_for_voided_invoice_notifies_owner(client, db, owner_h, job):
-    """Agreed: the invoice stays Void (you refund or un-void by hand), but the
-    Owner must be told the money arrived."""
     inv = await sent_invoice(client, owner_h, job)
     await client.post(f"/invoices/{inv['id']}/void", headers=owner_h)
     r = await post_webhook(client, checkout_completed_event(inv["id"]))
@@ -342,10 +335,7 @@ async def test_payment_for_voided_invoice_notifies_owner(client, db, owner_h, jo
     assert f"{business_year()}001" in notes[0].notification_message
 
 
-@known_bug("a payment for a voided invoice is ignored and nobody is told")
 async def test_repeat_delivery_for_voided_invoice_notifies_once(client, db, owner_h, job):
-    """Stripe can deliver the same event more than once. The voided-payment
-    notification must not repeat with it."""
     inv = await sent_invoice(client, owner_h, job)
     await client.post(f"/invoices/{inv['id']}/void", headers=owner_h)
     event = checkout_completed_event(inv["id"])

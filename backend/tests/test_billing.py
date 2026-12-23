@@ -721,7 +721,6 @@ async def test_three_invoices_sent_at_once_all_get_numbers(client, db, owner_h, 
     assert numbers == [f"{y}001", f"{y}002", f"{y}003"]
 
 
-@racy_known_bug("sending the same invoice twice at once emails the customer twice")
 async def test_same_invoice_sent_twice_at_once_emails_once(client, db, owner_h, job, fake_email):
     inv = await create_inv(client, owner_h, job)
     results = await asyncio.gather(*[client.post(f"/invoices/{inv['id']}/send", headers=owner_h)

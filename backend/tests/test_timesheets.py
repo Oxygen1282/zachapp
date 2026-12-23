@@ -385,7 +385,6 @@ async def test_edit_with_no_break(client, db, employee, manager_h, make_shift):
     assert r.json()["payable_time"] == 480
 
 
-@racy_known_bug("two simultaneous clock-ins both create a shift")
 async def test_simultaneous_clock_ins_make_one_shift(client, db, employee, employee_h):
     results = await asyncio.gather(*[client.post("/timesheets/clock-in", headers=employee_h)
                                      for _ in range(2)])

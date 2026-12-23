@@ -94,6 +94,7 @@ async def create_checkout_session(invoice, description: str) -> str:
         session = await run_in_threadpool(
             lambda: stripe.checkout.Session.create(
                 mode="payment",                     # one-time payment (not subscription)
+                payment_method_types=["card"],      # cards only; delayed methods (ACH) need async webhooks we don't handle
                 success_url=success_url,
                 cancel_url=cancel_url,
                 # Single summary line item for the whole invoice total. We pass

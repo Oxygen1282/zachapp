@@ -22,7 +22,7 @@ from services.numbering_service import next_number
 from services.email_service import send_email
 from services.email_templates import build_invoice_email
 from services.pdf_service import generate_invoice_pdf
-from services.notification_service import notify_invoice_paid, notify_invoice_first_view
+from services.notification_service import notify_invoice_paid, notify_invoice_first_view, notify_voided_invoice_payment
 
 from schemas.invoice import InvoiceCreate
 
@@ -302,6 +302,12 @@ async def delete_invoice(db: AsyncSession, invoice_id: int):
 # any step fails, nothing is committed and the invoice stays a clean draft.
 async def send_invoice(db: AsyncSession, invoice_id: int) -> Invoice:
 
+    # Serialize concurrent sends of the same invoice: take a row lock up front
+    # so two simultaneous sends can't both pass the Draft guard and email the
+    # customer twice. The loser blocks here, then sees the already-sent status
+    # below and is rejected — having done no work and sent no email.
+    await db.execute(select(Invoice.id).where(Invoice.id == invoice_id).with_for_update())
+
     # Load the invoice WITH its line items (needed for the PDF + totals).
     invoice = await get_invoice_by_id(db, invoice_id)
 
@@ -537,7 +543,11 @@ async def handle_successful_payment(db: AsyncSession, invoice_id: int) -> None:
 
     # Look up directly (not get_invoice_by_id, which raises 404): an unknown
     # invoice id must be ACKNOWLEDGED with a 200 so Stripe stops retrying.
-    result = await db.execute(select(Invoice).where(Invoice.id == invoice_id))
+    #
+    # FOR UPDATE serializes simultaneous duplicate deliveries of the same event:
+    # the first locks the row and marks it Paid (notifying once); the rest block,
+    # then fall through the "already Paid" guard below and do nothing.
+    result = await db.execute(select(Invoice).where(Invoice.id == invoice_id).with_for_update())
     invoice = result.scalar_one_or_none()
     if invoice is None:
         return
@@ -546,11 +556,22 @@ async def handle_successful_payment(db: AsyncSession, invoice_id: int) -> None:
     # nothing and treat it as success. (Without this, the second delivery would
     # hit mark_invoice_paid's "only Sent" guard and error.)
     if invoice.status == "Paid":
-        return 
+        return
 
-    # If it's not Sent (e.g. Draft or Void), something is off — a payment for a
-    # non-sent invoice shouldn't happen. Don't crash the webhook (Stripe would
-    # retry forever); just log-and-ignore by returning. In dev you'd inspect why.
+    # A payment for a VOIDED invoice: keep it Void (the owner refunds or un-voids
+    # by hand), but the owner MUST be told the money arrived. date_paid marks
+    # that we've recorded this payment, so repeat deliveries (and the FOR UPDATE
+    # lock above handles simultaneous ones) notify exactly once.
+    if invoice.status == "Void":
+        if invoice.date_paid is not None:
+            return 
+        invoice.date_paid = datetime.now(timezone.utc)
+        await notify_voided_invoice_payment(db, invoice)
+        await db.commit()
+        return
+
+    # Anything else (e.g. Draft) shouldn't happen — a payment for a non-sent
+    # invoice. Don't crash the webhook (Stripe would retry forever); just ignore.
     if invoice.status != "Sent":
         return 
 

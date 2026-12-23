@@ -102,6 +102,7 @@ class EstimatePublicRead(BaseModel):
     # approval/signature reflected back once they've acted).
     signature: str | None = None 
     signed_date: datetime | None = None 
+    change_request: str | None = None
 
     # Frozen tax display 
     tax_name: str | None = None 
