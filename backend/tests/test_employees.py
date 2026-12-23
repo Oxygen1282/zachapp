@@ -383,6 +383,26 @@ async def test_only_owner_cannot_demote_themselves(client, db, owner_h, owner):
     assert r.status_code == 400
     assert (await reload(db, User, owner.id)).permissions == "Owner"
 
+async def test_cannot_promote_to_owner(client, db, owner_h, employee):
+    r = await client.put(f"/users/{employee.id}",
+                         json=update_payload(employee, permissions="Owner"), headers=owner_h)
+    assert r.status_code == 400
+    assert (await reload(db, User, employee.id)).permissions == "Employee"
+
+
+async def test_owner_can_edit_own_profile(client, db, owner_h, owner):
+    r = await client.put(f"/users/{owner.id}",
+                         json=update_payload(owner, name="Renamed Owner"), headers=owner_h)
+    assert r.status_code == 200
+    reloaded = await reload(db, User, owner.id)
+    assert reloaded.name == "Renamed Owner"
+    assert reloaded.permissions == "Owner"
+    
+
+async def test_cannot_create_second_owner(client, owner_h):
+    r = await client.post("/users/", json=new_user_payload(permissions="Owner"), headers=owner_h)
+    assert r.status_code == 400
+
 
 async def test_create_user_blank_password_rejected(client, db, owner_h):
     r = await client.post("/users/", json=new_user_payload(password=""), headers=owner_h)

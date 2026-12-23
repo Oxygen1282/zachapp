@@ -80,9 +80,7 @@ async def test_public_view_shows_customer_fields_only(client, owner_h, make_clie
     assert len(body["items"]) == 2
     # Allow-list, not a block-list: ANY field not listed here reaching the public
     # page (client email, internal IDs, pdf path, archive flag...) fails the test.
-    # email_status is tolerated here only until it moves to the Owner's schema;
-    # the known-bug test below covers it.
-    assert set(body) - {"email_status"} == PUBLIC_ESTIMATE_FIELDS
+    assert set(body) == PUBLIC_ESTIMATE_FIELDS
     for item in body["items"]:
         assert set(item) == PUBLIC_ITEM_FIELDS
 
