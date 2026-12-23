@@ -16,7 +16,7 @@ JobStatus = Literal[
 
 class JobBase(BaseModel):
     description: str | None = None 
-    status: str | None = None
+    status: JobStatus | None = None
 
     # Literal restricts this field to EXACTLY these two strings. Pydantic
     # rejects any other value with a 422 before your code runs — so the API
