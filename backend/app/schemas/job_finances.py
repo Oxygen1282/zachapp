@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from datetime import datetime 
 
 # One employee's labor entry on a job.
@@ -7,8 +7,8 @@ from datetime import datetime
 # freezes). cost is never sent by the client — the backend computes it.
 class EmployeeCostEntryInput(BaseModel):
     user_id: int
-    hours: float 
-    rate: float | None = None       # present = keep frozen; absent = freeze fresh
+    hours: float = Field(ge=0)
+    rate: float | None = Field(default=None, ge=0)       # present = keep frozen; absent = freeze fresh
 
 # OUTPUT: the fully-resolved entry the backend returns/stores.
 class EmployeeCostEntry(BaseModel):
@@ -20,7 +20,7 @@ class EmployeeCostEntry(BaseModel):
 
 class JobFinancesCreate(BaseModel):
     job_id: int 
-    money_in: float
+    money_in: float = Field(ge=0)
 
     # Materials: unchanged name -> cost dict.
     materials_out: dict[str, float] = Field(default_factory=dict)
@@ -28,12 +28,28 @@ class JobFinancesCreate(BaseModel):
     # Employees: list of entries. Uses the INPUT shape (rate optional).
     employees_out: list[EmployeeCostEntryInput] = Field(default_factory=list)
 
+    @field_validator("materials_out")
+    @classmethod
+    def _materials_not_negative(cls, v: dict[str, float]) -> dict[str, float]:
+        # Material costs may be zero (a freebie) but never negative.
+        if any(cost < 0 for cost in v.values()):
+            raise ValueError("material costs must not be negative")
+        return v
+
 class JobFinancesUpdate(BaseModel):
     # Same editable fields as create, minus job_id (fixed by URL)
-    money_in: float 
+    money_in: float = Field(ge=0)
 
     materials_out: dict[str, float] = Field(default_factory=dict)
     employees_out: list[EmployeeCostEntryInput] = Field(default_factory=list)
+
+    @field_validator("materials_out")
+    @classmethod
+    def _materials_not_negative(cls, v: dict[str, float]) -> dict[str, float]:
+        # Material costs may be zero (a freebie) but never negative.
+        if any(cost < 0 for cost in v.values()):
+            raise ValueError("material costs must not be negative")
+        return v
 
 class JobFinancesRead(BaseModel):
     id: int 

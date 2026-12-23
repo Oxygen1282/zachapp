@@ -1,4 +1,4 @@
-from pydantic import BaseModel 
+from pydantic import BaseModel, field_validator
 
 # ---------------------------------------------------------------------------
 # Schemas describe the SHAPE of data crossing the API boundary, and Pydantic
@@ -18,7 +18,16 @@ class ItemBase(BaseModel):
 
     # Optional: description can be left out. "| None = None" means the field
     # may be null, and defaults to null if the client doesn't send it.
-    description: str | None = None 
+    description: str | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _name_not_blank(cls, v: str) -> str:
+        # Reject blank or whitespace-only names: store the trimmed value.
+        trimmed = v.strip()
+        if not trimmed:
+            raise ValueError("name must not be blank")
+        return trimmed
 
 # What the API expects in the BODY when CREATING an item (POST /items/).
 # It's just the base fields — no id, because the database assigns the id.

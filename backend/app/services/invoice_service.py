@@ -7,6 +7,7 @@ import secrets
 import os
 
 from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
 
 from fastapi import HTTPException
 
@@ -17,6 +18,7 @@ from models.client import Client
 from models.item import Item 
 from models.tax_location import TaxLocation
 
+from services.numbering_service import next_number
 from services.email_service import send_email
 from services.email_templates import build_invoice_email
 from services.pdf_service import generate_invoice_pdf
@@ -28,6 +30,12 @@ from schemas.invoice import InvoiceCreate
 # Helpers
 # ---------------------------------------------------------------------------
 
+# Round a money value to the nearest cent, half up. Python's round() uses
+# banker's rounding, and a float like 3.645 is stored slightly off, so go
+# through Decimal(str(...)) to get the intended half-up result.
+def _round_cents(value: float) -> float:
+    return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
 # Compute subtotal, tax, and total on an invoice, in one place.
 #
 # The tax RATE is passed in rather than read inside here, because it comes
@@ -36,19 +44,19 @@ from schemas.invoice import InvoiceCreate
 #   - Sent (later): the FROZEN tax_percentage stored on the invoice.
 # Passing the rate in lets both cases reuse this exact math.
 def _recompute_money(invoice: Invoice, tax_percentage: float | None) -> None:
-    invoice.subtotal = sum(
+    invoice.subtotal = _round_cents(sum(
         line.unit_price * line.quantity
         for line in invoice.items
-    )
+    ))
 
     if tax_percentage:
         # percentage is stored as a percent (8.0) so divide by 100
-        invoice.tax_amount = invoice.subtotal * (tax_percentage / 100)
+        invoice.tax_amount = _round_cents(invoice.subtotal * (tax_percentage / 100))
     else:
         invoice.tax_amount = 0.0
 
     # total is ALWAYS subtotal + tax_amount, regardless of wether there's tax
-    invoice.total = invoice.subtotal + invoice.tax_amount
+    invoice.total = _round_cents(invoice.subtotal + invoice.tax_amount)
 
 # Look up the live rate for a draft's selected tax location. Returns None if
 # no location is selected (no tax). Raises if an invalid id was sent.
@@ -83,37 +91,12 @@ async def _ensure_catalog_item(db: AsyncSession, name: str, description: str | N
         db.add(Item(name=name, description=description))
 
 # Produce the next invoice number: 4-digit year + 3-digit per-year sequence,
-# e.g. "2026013" for the 13th invoice sent in 2026.
-#
-# Approach (option a): derive everything, store no counter.
-#   - Year comes from the current date (rolls over on its own each Jan 1).
-#   - Sequence = (highest sequence already used THIS year) + 1.
-# Only SENT invoices have numbers (drafts are null), so this naturally counts
+# e.g. "2026013" for the 13th invoice sent in 2026. The sequence comes from a
+# persistent counter (numbering_service.next_number) so a deleted invoice's
+# number is never reused, and two concurrent sends can't collide on it.
 async def _generate_invoice_number(db: AsyncSession)  -> str:
     year = datetime.now(timezone.utc).year 
-    year_prefix = str(year)  
-
-    # Find the highest existing invoice_number that starts with this year.
-    # We sort descending and take the top one; if none exist yet this year,
-    # there's nothing, so we start the sequence at 0.
-    result = await db.execute(
-        select(Invoice.invoice_number)
-            .where(Invoice.invoice_number.like(f"{year_prefix}%"))
-            .order_by(Invoice.invoice_number.desc())
-            .limit(1)
-    )
-    highest = result.scalar_one_or_none()
-
-    if highest is None:
-        # First invoice of the year
-        next_sequence = 1
-    else: 
-        # highest looks like "2026012" -> the last 3 chars are the sequence.
-        last_sequence = int(highest[4:])    # chars after the 4-digit year
-        next_sequence = last_sequence + 1
-
-    # Zero-pad the sequence to 3 digits and join to the year: "2026" + "013".
-    return f"{year_prefix}{next_sequence:03d}"
+    return await next_number(db, "invoice", year)
 
 # If a job has at least one invoice and ALL of them are Paid, set the job's
 # status to "Paid". Otherwise leave the job's status alone.
@@ -125,11 +108,15 @@ async def _reflect_paid_status_on_job(db: AsyncSession, job_id: int) -> None:
     )
     statuses = result.scalars().all()
 
-    # No invoices at all -> nothing to reflect.
+    # Void invoices are not part of the balance — exclude them entirely. A void
+    # invoice neither blocks Paid nor counts toward it.
+    statuses = [s for s in statuses if s != "Void"]
+
+    # No invoices at all -> nothing to reflect. (e.g. only voids)
     if len(statuses) == 0:
         return 
     
-    # Every invoice paid?
+    # Every (non-void) invoice paid?
     all_paid = all(status == "Paid" for status in statuses)
 
     if all_paid:
@@ -235,6 +222,19 @@ async def update_invoice(db: AsyncSession, invoice_id: int, data: InvoiceCreate)
             status_code=400,
             detail="Only draft invoices can be edited",
         )
+
+    # Validate the referenced rows BEFORE mutating the invoice. Assigning a bad
+    # id first and only checking it later lets the next query autoflush it, so
+    # Postgres' foreign key surfaces as a 500 instead of a clean 404/400.
+    job_result = await db.execute(select(Job).where(Job.id == data.job_id))
+    if job_result.scalar_one_or_none() is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Job does not exist",
+        )
+
+    # Validates the tax location (raises 400 if it's missing) and returns its rate.
+    tax_rate = await _get_live_tax_rate(db, data.tax_location_id)
     
     # Replace the whole line set. Clearing the list deletes the old rows via
     # delete-orphan (from piece 1); re-appending creates the new ones. This
@@ -260,7 +260,6 @@ async def update_invoice(db: AsyncSession, invoice_id: int, data: InvoiceCreate)
             )
         )
 
-    tax_rate = await _get_live_tax_rate(db, data.tax_location_id)
     _recompute_money(invoice, tax_rate)
 
     invoice.last_modified = datetime.now(timezone.utc)
@@ -376,7 +375,7 @@ async def send_invoice(db: AsyncSession, invoice_id: int) -> Invoice:
     invoice.status = "Sent"
 
     # ---- Render + save the PDF, store its path ----
-    pdf_path = generate_invoice_pdf(invoice, client_name, job_address)
+    pdf_path = generate_invoice_pdf(invoice, client_name, job_address, job.job_type)
     invoice.pdf_path = pdf_path
 
     invoice.last_modified = datetime.now(timezone.utc)
@@ -423,7 +422,7 @@ async def send_invoice(db: AsyncSession, invoice_id: int) -> Invoice:
 # email was fixed after a typo. Returns the invoice with email_status set.
 async def resend_invoice_email(db: AsyncSession, invoice_id: int) -> Invoice:
 
-    invoice = await get_invoice_by_id(invoice_id)
+    invoice = await get_invoice_by_id(db, invoice_id)
 
     # Only a sent/paid/void invoice HAS been emailed — a draft never was, so
     # there's nothing to resend. (A draft has no number/PDF anyway.)
@@ -516,7 +515,7 @@ async def mark_invoice_paid(db: AsyncSession, invoice_id: int) -> Invoice:
 
     # ---- Regenerate the PDF (now with the PAID watermark) ----
     # Overwrites the same file (same client + invoice number -> same filename).
-    pdf_path = generate_invoice_pdf(invoice, client_name, job_address)
+    pdf_path = generate_invoice_pdf(invoice, client_name, job_address, job.job_type)
     invoice.pdf_path = pdf_path
 
     invoice.last_modified = datetime.now(timezone.utc)
@@ -536,7 +535,12 @@ async def mark_invoice_paid(db: AsyncSession, invoice_id: int) -> Invoice:
 # event more than once.
 async def handle_successful_payment(db: AsyncSession, invoice_id: int) -> None:
 
-    invoice = await get_invoice_by_id(db, invoice_id)
+    # Look up directly (not get_invoice_by_id, which raises 404): an unknown
+    # invoice id must be ACKNOWLEDGED with a 200 so Stripe stops retrying.
+    result = await db.execute(select(Invoice).where(Invoice.id == invoice_id))
+    invoice = result.scalar_one_or_none()
+    if invoice is None:
+        return
 
     # IDEMPOTENCY: if it's already Paid, this is a duplicate/retry event — do
     # nothing and treat it as success. (Without this, the second delivery would
@@ -587,10 +591,14 @@ async def void_invoice(db: AsyncSession, invoice_id: int) -> Invoice:
     # Flip status BEFORE regenerating so the PDF gets the VOID watermark.
     invoice.status = "Void"
 
-    pdf_path = generate_invoice_pdf(invoice, client_name, job_address)
+    pdf_path = generate_invoice_pdf(invoice, client_name, job_address, job.job_type)
     invoice.pdf_path = pdf_path
 
     invoice.last_modified = datetime.now(timezone.utc)
+
+    # Voiding can complete a job: if every remaining non-void invoice is now
+    # Paid, the job flips to Paid. Nothing re-checked this before.
+    await _reflect_paid_status_on_job(db, invoice.job_id)
 
     await db.commit()
     return await get_invoice_by_id(db, invoice_id)

@@ -146,10 +146,7 @@ async def test_pay_link_already_paid_redirects_to_friendly_page(client, owner_h,
     assert fake_stripe.sessions == []
 
 
-@known_bug("pay link checks 'VOID' but the status is 'Void'")
 async def test_pay_link_void_invoice_rejected(client, owner_h, job, fake_stripe):
-    """Known bug (see the known_bug mark): the route checks "VOID" but voiding stores
-    "Void", so a voided invoice can still be paid."""
     inv = await sent_invoice(client, owner_h, job)
     await client.post(f"/invoices/{inv['id']}/void", headers=owner_h)
     r = await client.get(f"/public/invoices/{inv['public_token']}/pay")
@@ -241,10 +238,7 @@ async def test_webhook_ignores_invoices_that_are_not_sent(client, db, owner_h, j
     assert await notification_count(db) == 0
 
 
-@known_bug("webhook returns 404 for unknown invoices, so Stripe retries")
 async def test_webhook_unknown_invoice_is_acknowledged(client, db):
-    """Known bug (see the known_bug mark): unknown invoice ids must get a 200 so Stripe
-    stops retrying (currently 404)."""
     r = await post_webhook(client, checkout_completed_event(9999))
     assert r.status_code == 200
     assert await notification_count(db) == 0
@@ -298,7 +292,6 @@ async def test_webhook_when_secret_not_configured(client, db, owner_h, job, monk
 # Rules added after review
 # ---------------------------------------------------------------------------
 
-@known_bug("totals aren't rounded to cents: the PDF shows $57.65 but Stripe charges $57.64")
 @pytest.mark.real_pdf
 async def test_stripe_charge_matches_pdf_total(client, db, owner_h, job, make_tax, fake_stripe):
     """$54.00 at 6.75% tax = $3.645 tax. Money is rounded to the cent once

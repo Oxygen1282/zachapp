@@ -60,12 +60,7 @@ def _alembic_config():
     return cfg
 
 
-@known_bug("invoices.public_token: migration made constraint + plain index, model declares one unique index")
 def test_models_match_migrated_schema(test_database):
-    """After `alembic upgrade head`, the database must look exactly like the
-    SQLAlchemy models — i.e. nobody changed a model without a migration.
-    Known bug (see the known_bug mark): invoices.public_token was migrated as a unique
-    constraint + plain index, but the model declares one unique index."""
     from alembic.autogenerate import compare_metadata
     from alembic.migration import MigrationContext
 

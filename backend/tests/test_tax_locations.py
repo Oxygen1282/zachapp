@@ -39,8 +39,6 @@ async def test_create_tax_location_validation(client, owner_h, payload):
     r = await client.post("/tax_locations/", json=payload, headers=owner_h)
     assert r.status_code == 422
 
-
-@known_bug("blank tax location names are accepted")
 @pytest.mark.parametrize("name", ["", "   "])
 async def test_blank_name_rejected(client, owner_h, name):
     r = await client.post("/tax_locations/", json={"name": name, "percentage": 6},

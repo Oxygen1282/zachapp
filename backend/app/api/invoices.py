@@ -184,7 +184,7 @@ async def pay_invoice(
             status_code=303
         )
 
-    if invoice.status == "VOID":
+    if invoice.status == "Void":
         raise HTTPException(
             status_code=400,
             detail="This invoice has been voided",

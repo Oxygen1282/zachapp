@@ -325,10 +325,7 @@ async def test_update_estimate_not_found(client, owner_h, make_client):
     assert_not_found(r)
 
 
-@known_bug("autoflush hits the foreign key before the tax check (500)")
 async def test_update_estimate_tax_location_not_found(client, owner_h, make_client):
-    """Known bug (see the known_bug mark): the bad id is put on the estimate before it is
-    checked, the next query autoflushes it, and Postgres' foreign key gives a 500."""
     c = await make_client()
     e = await create_est(client, owner_h, c)
     r = await client.put(f"/estimates/{e['id']}", json=est_payload(c, tax_location_id=9999),
@@ -345,11 +342,7 @@ async def test_update_estimate_to_missing_client_gives_404(client, owner_h, make
     assert_not_found(r)
 
 
-@known_bug("client not checked when a job is set (500)")
-async def test_update_job_estimate_to_missing_client_gives_404(client, owner_h, make_client,
-                                                               make_job):
-    """Known bug (see the known_bug mark): with a job, the client id is never checked and
-    the foreign key error surfaces as a 500."""
+async def test_update_job_estimate_to_missing_client_gives_404(client, owner_h, make_client, make_job):
     c = await make_client()
     j = await make_job(client=c)
     e = await create_est(client, owner_h, c, j)
@@ -395,9 +388,7 @@ async def test_delete_sent_estimate_wrong_password(client, db, owner_h, make_cli
     assert await reload(db, Estimate, e["id"]) is not None
 
 
-@known_bug("a missing password is passed to bcrypt (500)")
 async def test_delete_sent_estimate_without_password_gives_403(client, db, owner_h, make_client):
-    """Known bug (see the known_bug mark): currently bcrypt gets None and crashes (500)."""
     c = await make_client()
     e = await create_est(client, owner_h, c)
     await set_status(db, e["id"], "Awaiting Response")
@@ -471,7 +462,6 @@ async def test_send_numbers_estimates_in_sequence(client, owner_h, make_client):
     assert (await send_est(client, owner_h, d["id"]))["estimate_number"] == f"{y}003"
 
 
-@known_bug("the next number is max+1 of the remaining rows, so a deleted number is reused")
 async def test_deleted_estimate_number_is_never_reused(client, owner_h, make_client):
     c = await make_client()
     a = await create_est(client, owner_h, c)
@@ -561,12 +551,8 @@ async def test_send_with_email_failure_still_sends(client, db, owner_h, make_cli
     assert len(fake_email.sent) == 1
 
 
-@known_bug("EstimateRead drops email_status")
 @pytest.mark.parametrize("succeed, expected", [(True, "sent"), (False, "failed")])
-async def test_send_reports_email_status(client, owner_h, make_client, fake_email,
-                                         succeed, expected):
-    """Known bug (see the known_bug mark): email_status is computed but missing from
-    the owner's EstimateRead response (it's only on the public schema)."""
+async def test_send_reports_email_status(client, owner_h, make_client, fake_email, succeed, expected):
     fake_email.succeed = succeed
     c = await make_client()
     e = await create_est(client, owner_h, c)
@@ -574,11 +560,8 @@ async def test_send_reports_email_status(client, owner_h, make_client, fake_emai
     assert body.get("email_status") == expected
 
 
-@known_bug("EstimateRead drops email_status")
 @pytest.mark.parametrize("succeed, expected", [(True, "sent"), (False, "failed")])
-async def test_resend_reports_email_status(client, owner_h, make_client, fake_email,
-                                           succeed, expected):
-    """Known bug (see the known_bug mark): same as above, for resend."""
+async def test_resend_reports_email_status(client, owner_h, make_client, fake_email, succeed, expected):
     c = await make_client()
     e = await create_est(client, owner_h, c)
     await send_est(client, owner_h, e["id"])
@@ -768,9 +751,7 @@ async def test_link_estimate_not_found(client, owner_h, make_job):
     assert_not_found(r)
 
 
-@known_bug("link-job never checks the job exists (500)")
 async def test_link_to_missing_job_gives_404(client, db, owner_h, make_client):
-    """Known bug (see the known_bug mark): currently a database error (500)."""
     c = await make_client()
     e = await create_est(client, owner_h, c)
     r = await client.post(f"/estimates/{e['id']}/link-job",
@@ -778,9 +759,7 @@ async def test_link_to_missing_job_gives_404(client, db, owner_h, make_client):
     assert_not_found(r)
 
 
-@known_bug("link-job never checks the job's client")
 async def test_link_to_other_clients_job_gives_400(client, db, owner_h, make_client, make_job):
-    """Known bug (see the known_bug mark): linking across clients is currently allowed."""
     mine = await make_client(name="Mine")
     theirs = await make_client(name="Theirs")
     e = await create_est(client, owner_h, mine)
@@ -795,20 +774,14 @@ async def test_link_to_other_clients_job_gives_400(client, db, owner_h, make_cli
 # Job status lifecycle driven by estimates (agreed rules)
 # ---------------------------------------------------------------------------
 
-@known_bug("job status lifecycle not implemented")
-async def test_drafting_estimate_moves_new_job_to_estimate_drafted(client, db, owner_h,
-                                                                   make_client, make_job):
-    """Known bug (see the known_bug mark)."""
+async def test_drafting_estimate_moves_new_job_to_estimate_drafted(client, db, owner_h, make_client, make_job):
     c = await make_client()
     j = await make_job(client=c, status="New (No Estimates)")
     await create_est(client, owner_h, c, j)
     assert await job_status(db, j.id) == "Estimate Drafted"
 
 
-@known_bug("job status lifecycle not implemented")
-async def test_sending_estimate_moves_job_to_estimate_sent(client, db, owner_h,
-                                                           make_client, make_job):
-    """Known bug (see the known_bug mark)."""
+async def test_sending_estimate_moves_job_to_estimate_sent(client, db, owner_h, make_client, make_job):
     c = await make_client()
     j = await make_job(client=c, status="New (No Estimates)")
     e = await create_est(client, owner_h, c, j)
@@ -817,8 +790,7 @@ async def test_sending_estimate_moves_job_to_estimate_sent(client, db, owner_h,
 
 
 @pytest.mark.parametrize("status", ["Scheduled", "In Progress", "Completed", "Paid", "Canceled"])
-async def test_estimates_never_move_a_later_job_backwards(client, db, owner_h, make_client,
-                                                          make_job, status):
+async def test_estimates_never_move_a_later_job_backwards(client, db, owner_h, make_client, make_job, status):
     c = await make_client()
     j = await make_job(client=c, status=status)
     e = await create_est(client, owner_h, c, j)
@@ -835,10 +807,7 @@ async def test_drafting_another_estimate_does_not_undo_estimate_sent(
     assert await job_status(db, j.id) == "Estimate Sent"
 
 
-@known_bug("job status lifecycle not implemented")
-async def test_editing_estimate_onto_a_job_moves_it_to_estimate_drafted(
-        client, db, owner_h, make_client, make_job):
-    """Known bug (see the known_bug mark)."""
+async def test_editing_estimate_onto_a_job_moves_it_to_estimate_drafted(client, db, owner_h, make_client, make_job):
     c = await make_client()
     j = await make_job(client=c, status="New (No Estimates)")
     e = await create_est(client, owner_h, c)
@@ -847,10 +816,7 @@ async def test_editing_estimate_onto_a_job_moves_it_to_estimate_drafted(
     assert await job_status(db, j.id) == "Estimate Drafted"
 
 
-@known_bug("job status lifecycle not implemented")
-async def test_linking_draft_estimate_moves_job_to_estimate_drafted(
-        client, db, owner_h, make_client, make_job):
-    """Known bug (see the known_bug mark)."""
+async def test_linking_draft_estimate_moves_job_to_estimate_drafted(client, db, owner_h, make_client, make_job):
     c = await make_client()
     j = await make_job(client=c, status="New (No Estimates)")
     e = await create_est(client, owner_h, c)
@@ -859,11 +825,8 @@ async def test_linking_draft_estimate_moves_job_to_estimate_drafted(
     assert await job_status(db, j.id) == "Estimate Drafted"
 
 
-@known_bug("job status lifecycle not implemented")
 @pytest.mark.parametrize("est_status", ["Awaiting Response", "Awaiting Changes", "Approved"])
-async def test_linking_sent_estimate_moves_job_to_estimate_sent(
-        client, db, owner_h, make_client, make_job, est_status):
-    """Known bug (see the known_bug mark)."""
+async def test_linking_sent_estimate_moves_job_to_estimate_sent(client, db, owner_h, make_client, make_job, est_status):
     c = await make_client()
     j = await make_job(client=c, status="New (No Estimates)")
     e = await create_est(client, owner_h, c)
@@ -883,11 +846,8 @@ async def test_linking_never_moves_a_later_job_backwards(client, db, owner_h, ma
     assert await job_status(db, j.id) == "In Progress"
 
 
-@known_bug("job status lifecycle not implemented")
 @pytest.mark.parametrize("job_status_before", ["Estimate Drafted", "Estimate Sent"])
-async def test_deleting_last_estimate_reverts_job_to_new(client, db, owner_h, make_client,
-                                                         make_job, job_status_before):
-    """Known bug (see the known_bug mark)."""
+async def test_deleting_last_estimate_reverts_job_to_new(client, db, owner_h, make_client, make_job, job_status_before):
     c = await make_client()
     j = await make_job(client=c, status=job_status_before)
     e = await create_est(client, owner_h, c, j)
@@ -896,8 +856,7 @@ async def test_deleting_last_estimate_reverts_job_to_new(client, db, owner_h, ma
     assert await job_status(db, j.id) == "New (No Estimates)"
 
 
-async def test_deleting_one_of_two_estimates_keeps_job_status(client, db, owner_h, make_client,
-                                                              make_job):
+async def test_deleting_one_of_two_estimates_keeps_job_status(client, db, owner_h, make_client, make_job):
     c = await make_client()
     j = await make_job(client=c, status="Estimate Drafted")
     e1 = await create_est(client, owner_h, c, j)
@@ -915,10 +874,7 @@ async def test_deleting_last_estimate_of_scheduled_job_keeps_status(
     assert await job_status(db, j.id) == "Scheduled"
 
 
-@known_bug("job status lifecycle not implemented")
-async def test_moving_last_estimate_off_job_reverts_job_to_new(client, db, owner_h,
-                                                               make_client, make_job):
-    """Known bug (see the known_bug mark)."""
+async def test_moving_last_estimate_off_job_reverts_job_to_new(client, db, owner_h, make_client, make_job):
     c = await make_client()
     j = await make_job(client=c, status="Estimate Drafted")
     e = await create_est(client, owner_h, c, j)
@@ -932,9 +888,7 @@ async def test_moving_last_estimate_off_job_reverts_job_to_new(client, db, owner
 # Rules added after review
 # ---------------------------------------------------------------------------
 
-@known_bug("create skips the same-client check that link-job is meant to have")
-async def test_create_estimate_on_another_clients_job_rejected(client, db, owner_h, make_client,
-                                                               make_job):
+async def test_create_estimate_on_another_clients_job_rejected(client, db, owner_h, make_client, make_job):
     mine = await make_client(name="Mine", email="mine@x.com")
     theirs = await make_client(name="Theirs", email="theirs@x.com")
     their_job = await make_job(client=theirs)
@@ -943,7 +897,6 @@ async def test_create_estimate_on_another_clients_job_rejected(client, db, owner
     assert (await db.execute(select(func.count()).select_from(Estimate))).scalar_one() == 0
 
 
-@known_bug("line items accept blank names, zero/negative quantities and negative prices")
 @pytest.mark.parametrize("bad_item", [
     {"name": "", "unit_price": 10.0, "quantity": 1},
     {"name": "   ", "unit_price": 10.0, "quantity": 1},
@@ -1013,11 +966,8 @@ async def test_change_request_moves_estimate_to_top_of_list(client, owner_h, mak
     assert ids == [a["id"], b["id"]]
 
 
-@known_bug("totals aren't rounded to cents")
 @pytest.mark.real_pdf
 async def test_estimate_money_is_rounded_to_cents(client, db, owner_h, make_client, make_tax):
-    """$54.00 at 6.75% = $3.645 tax: stored and printed as $3.65 / $57.65, like
-    invoices. Fixing only invoices must not pass."""
     c = await make_client()
     t = await make_tax(name="Akron", percentage=6.75)
     e = await create_est(client, owner_h, c, tax_location_id=t.id,
@@ -1029,7 +979,6 @@ async def test_estimate_money_is_rounded_to_cents(client, db, owner_h, make_clie
     assert "Total $57.65" in pdf_text(row.pdf_path)
 
 
-@racy_known_bug("concurrent sends race on the next number (unique violation -> 500)")
 async def test_three_estimates_sent_at_once_all_get_numbers(client, owner_h, make_client):
     c = await make_client()
     ests = [await create_est(client, owner_h, c) for _ in range(3)]

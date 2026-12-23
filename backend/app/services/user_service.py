@@ -90,8 +90,10 @@ async def update_user(db: AsyncSession, user_id: int, data: UserUpdate) -> User:
     user.pay_type = data.pay_type
     user.pay_rate = data.pay_rate 
 
-    # Only change the password if a new one was provided; blank = keep current.
-    if data.password:
+    # Only change the password if a real one was provided; blank OR spaces-only
+    # = keep current. A spaces-only string is truthy, so strip() before testing,
+    # otherwise "   " would be hashed and become the password.
+    if data.password and data.password.strip():
         user.password_hash = hash_password(data.password)
 
     await db.commit()

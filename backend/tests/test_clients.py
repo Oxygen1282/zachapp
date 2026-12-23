@@ -230,15 +230,12 @@ async def test_delete_client_ignores_other_clients_jobs_and_estimates(client, db
     assert await reload(db, Client, busy.id) is not None
 
 
-@known_bug("blank client names are accepted")
 @pytest.mark.parametrize("name", ["", "   "])
 async def test_create_client_blank_name_rejected(client, db, manager_h, name):
     r = await client.post("/clients/", json=client_payload(name=name), headers=manager_h)
     assert r.status_code in (400, 422)
     assert (await db.execute(select(func.count()).select_from(Client))).scalar_one() == 0
 
-
-@known_bug("blank client names are accepted")
 async def test_update_client_blank_name_rejected(client, db, manager_h, make_client):
     c = await make_client(name="Keep Me")
     r = await client.put(f"/clients/{c.id}", json=client_payload(name="  "), headers=manager_h)
@@ -254,7 +251,6 @@ async def test_delete_client_not_found(client, manager_h):
 BLANK_ADDR = {"street": "", "street_line2": "", "city": "", "state": "", "zip": ""}
 
 
-@known_bug("a client address with every field blank is accepted")
 async def test_create_client_all_blank_address_rejected(client, db, manager_h):
     r = await client.post("/clients/", json=client_payload(addresses=[BLANK_ADDR]),
                           headers=manager_h)
@@ -262,7 +258,6 @@ async def test_create_client_all_blank_address_rejected(client, db, manager_h):
     assert (await db.execute(select(func.count()).select_from(ClientAddress))).scalar_one() == 0
 
 
-@known_bug("a client address with every field blank is accepted")
 async def test_update_client_all_blank_address_rejected(client, db, manager_h, make_client):
     c = await make_client()
     r = await client.put(f"/clients/{c.id}", json=client_payload(addresses=[BLANK_ADDR]),

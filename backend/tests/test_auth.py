@@ -182,9 +182,7 @@ async def test_guards_use_current_database_role_not_token_role(client, db, emplo
     assert (await client.get("/finances/", headers=headers)).status_code == 200
 
 
-@known_bug("get_current_user never checks is_active")
 async def test_deactivated_user_with_live_token_is_rejected(client, db, employee):
-    """Known bug (see the known_bug mark): deactivation must take effect immediately."""
     headers = auth_header(employee)
     employee.is_active = False
     await db.commit()
@@ -375,9 +373,7 @@ async def test_employee_passes_the_guard_on_user_routes(
 
 
 _OWNER_CASES = [
-    pytest.param(m, p, lvl, id=f"{m} {p}",
-                 marks=[known_bug("resend_invoice_email calls get_invoice_by_id without db (500)")]
-                 if p == "/invoices/999/resend-email" else [])
+    pytest.param(m, p, lvl, id=f"{m} {p}")
     for m, p, lvl in ROUTES if "clock-in" not in p
 ]
 

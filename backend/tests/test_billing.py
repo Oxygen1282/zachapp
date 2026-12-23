@@ -236,18 +236,14 @@ async def test_update_invoice_not_found(client, owner_h, job):
     assert_not_found(r)
 
 
-@known_bug("update_invoice never checks the job exists (500)")
 async def test_update_invoice_to_missing_job_gives_404(client, owner_h, job):
-    """Known bug (see the known_bug mark): currently a database error (500)."""
     inv = await create_inv(client, owner_h, job)
     r = await client.put(f"/invoices/{inv['id']}", json=inv_payload(job, job_id=9999),
                          headers=owner_h)
     assert_not_found(r)
 
 
-@known_bug("autoflush hits the foreign key before the tax check (500)")
 async def test_update_invoice_tax_location_not_found(client, owner_h, job):
-    """Known bug (see the known_bug mark): same autoflush bug as estimates (500)."""
     inv = await create_inv(client, owner_h, job)
     r = await client.put(f"/invoices/{inv['id']}", json=inv_payload(job, tax_location_id=9999),
                          headers=owner_h)
@@ -420,9 +416,7 @@ async def test_send_invoice_not_found(client, owner_h):
 # Resend email
 # ---------------------------------------------------------------------------
 
-@known_bug("resend_invoice_email calls get_invoice_by_id without db (500)")
 async def test_resend_invoice_email(client, owner_h, job, fake_email):
-    """Known bug (see the known_bug mark): get_invoice_by_id is called without db (500)."""
     inv = await sent_invoice(client, owner_h, job)
     r = await client.post(f"/invoices/{inv['id']}/resend-email", headers=owner_h)
     assert r.status_code == 200
@@ -439,9 +433,7 @@ async def test_resend_invoice_email(client, owner_h, job, fake_email):
     assert r.json()["status"] == "Sent"
 
 
-@known_bug("resend_invoice_email calls get_invoice_by_id without db (500)")
 async def test_resend_invoice_email_failure_reported(client, owner_h, job, fake_email):
-    """Known bug (see the known_bug mark) (same bug)."""
     inv = await sent_invoice(client, owner_h, job)
     fake_email.succeed = False
     r = await client.post(f"/invoices/{inv['id']}/resend-email", headers=owner_h)
@@ -449,17 +441,13 @@ async def test_resend_invoice_email_failure_reported(client, owner_h, job, fake_
     assert r.json()["email_status"] == "failed"
 
 
-@known_bug("resend_invoice_email calls get_invoice_by_id without db (500)")
 async def test_resend_draft_invoice_rejected(client, owner_h, job):
-    """Known bug (see the known_bug mark) (same bug: crashes before the status check)."""
     inv = await create_inv(client, owner_h, job)
     r = await client.post(f"/invoices/{inv['id']}/resend-email", headers=owner_h)
     assert r.status_code == 400
 
 
-@known_bug("resend_invoice_email calls get_invoice_by_id without db (500)")
 async def test_resend_client_without_email_rejected(client, db, owner_h, job):
-    """Known bug (see the known_bug mark) (same bug)."""
     inv = await sent_invoice(client, owner_h, job)
     from models.client import Client
     c = await reload(db, Client, job.client_id)
@@ -469,9 +457,7 @@ async def test_resend_client_without_email_rejected(client, db, owner_h, job):
     assert r.status_code == 400
 
 
-@known_bug("resend_invoice_email calls get_invoice_by_id without db (500)")
 async def test_resend_invoice_not_found(client, owner_h):
-    """Known bug (see the known_bug mark) (same bug)."""
     r = await client.post("/invoices/9999/resend-email", headers=owner_h)
     assert_not_found(r)
 
@@ -510,9 +496,7 @@ async def test_mark_paid_notifies_owner(client, db, owner_h, job):
     assert f"#{business_year()}001" in notes[0].notification_message
 
 
-@known_bug("notification reads \"Jane Doe's paid\"")
 async def test_mark_paid_notification_wording(client, db, owner_h, job):
-    """Known bug (see the known_bug mark): message reads "Jane Doe's paid the invoice"."""
     inv = await sent_invoice(client, owner_h, job)
     await client.post(f"/invoices/{inv['id']}/paid", headers=owner_h)
     note = (await db.execute(select(Notification))).scalars().one()
@@ -546,9 +530,7 @@ async def test_draft_invoice_keeps_job_from_becoming_paid(client, db, owner_h, j
     assert await job_status(db, job.id) == "Completed"
 
 
-@known_bug("Void invoices are counted as unpaid")
 async def test_paid_plus_void_makes_job_paid(client, db, owner_h, job):
-    """Known bug (see the known_bug mark): void invoices are ignored when deciding Paid."""
     a = await sent_invoice(client, owner_h, job)
     b = await sent_invoice(client, owner_h, job)
     await client.post(f"/invoices/{b['id']}/void", headers=owner_h)
@@ -556,9 +538,7 @@ async def test_paid_plus_void_makes_job_paid(client, db, owner_h, job):
     assert await job_status(db, job.id) == "Paid"
 
 
-@known_bug("voiding never re-checks the job's Paid status")
 async def test_voiding_last_unpaid_invoice_makes_job_paid(client, db, owner_h, job):
-    """Known bug (see the known_bug mark): void invoices are ignored when deciding Paid."""
     a = await sent_invoice(client, owner_h, job)
     b = await sent_invoice(client, owner_h, job)
     await client.post(f"/invoices/{a['id']}/paid", headers=owner_h)
@@ -700,7 +680,6 @@ async def test_editing_invoice_moves_it_to_top_of_list(client, owner_h, job):
         [a["id"], b["id"]]
 
 
-@known_bug("'due in days' is accepted without a number of days")
 @pytest.mark.parametrize("days", [None, 0, -5])
 async def test_due_in_days_needs_a_positive_number(client, db, owner_h, job, days):
     r = await client.post("/invoices/", json=inv_payload(job, due_type="days", due_days=days),
@@ -709,7 +688,6 @@ async def test_due_in_days_needs_a_positive_number(client, db, owner_h, job, day
     assert (await db.execute(select(func.count()).select_from(Invoice))).scalar_one() == 0
 
 
-@known_bug("line items accept blank names, zero/negative quantities and negative prices")
 @pytest.mark.parametrize("bad_item", [
     {"name": "", "unit_price": 10.0, "quantity": 1},
     {"name": "   ", "unit_price": 10.0, "quantity": 1},
@@ -733,7 +711,6 @@ async def test_invoice_number_year_uses_business_local_time(client, owner, job):
         assert (await send_inv(client, h, inv["id"]))["invoice_number"] == "2026001"
 
 
-@racy_known_bug("concurrent sends race on the next number (unique violation -> 500)")
 async def test_three_invoices_sent_at_once_all_get_numbers(client, db, owner_h, job):
     invs = [await create_inv(client, owner_h, job) for _ in range(3)]
     results = await asyncio.gather(*[client.post(f"/invoices/{i['id']}/send", headers=owner_h)

@@ -44,6 +44,12 @@ async def get_current_user(
             detail="User no longer exists",
         )
 
+    if not user.is_active:
+        raise HTTPException(
+            status_code=401,
+            detail="Account is deactivated",
+        )
+
     return user 
 
 # Guard: requires Owner OR Manager (content-editing tier).

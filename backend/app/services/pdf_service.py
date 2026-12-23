@@ -1,7 +1,7 @@
 import os 
 from datetime import timedelta 
 
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import Environment, FileSystemLoader, select_autoescape
 from weasyprint import HTML 
 
 from models.invoice import Invoice 
@@ -13,23 +13,28 @@ OUTPUT_DIR = "/app/invoice_files"   # the mounted volume
 
 # Jinja environment, pointed at the templates folder. Created once at import
 # and reused — loading the environment per-call would be wasteful.
-_jinja_env = Environment(loader=FileSystemLoader(TEMPLATE_DIR))
+_jinja_env = Environment(
+    loader=FileSystemLoader(TEMPLATE_DIR),
+    autoescape=select_autoescape(["html"]),
+)
 
-# Turn a client name + invoice number into a safe filename, e.g.
-# "Dan Surrell" + "2026013" -> "dan_surrell_2026013.pdf". Lowercased, spaces
+# Turn a client name + document number into a safe filename, e.g.
+# "Dan Surrell" + "2026013" + "invoice" -> "dan_surrell_invoice_2026013.pdf".
+# The `kind` segment ("invoice"/"estimate") keeps an invoice and an estimate
+# that share a client and number from colliding on one path. Lowercased, spaces
 # to underscores, and stripped of anything that isn't alphanumeric/underscore
 # so the OS never chokes on odd characters in a client's name.
-def _build_filename(client_name: str, invoice_number: str) -> str:
+def _build_filename(client_name: str, number: str, kind: str) -> str:
     safe_name = "".join(
         c if c.isalnum() else "_"
         for c in client_name.lower()
     ).strip("_")
-    return f"{safe_name}_{invoice_number}.pdf"
+    return f"{safe_name}_{kind}_{number}.pdf"
 
 # Build the flat dict of values the template expects, out of the invoice and
 # its related objects. This is the ONE place that decides how each field is
 # presented (dates formatted, due date computed, is_paid derived).
-def _build_invoice_context(invoice: Invoice, client_name: str, job_address: str) -> dict:
+def _build_invoice_context(invoice: Invoice, client_name: str, job_address: str, brand: str) -> dict:
 
     # Due date display: "On Completion", or issued + due_days as a date.
     if invoice.due_type == "days" and invoice.due_days is not None and invoice.date_issued:
@@ -52,6 +57,7 @@ def _build_invoice_context(invoice: Invoice, client_name: str, job_address: str)
     return {
         "client_name": client_name,
         "job_address": job_address,
+        "brand": brand,
 
         "invoice_number": invoice.invoice_number,
         "invoice_title": invoice.invoice_title,
@@ -75,18 +81,18 @@ def _build_invoice_context(invoice: Invoice, client_name: str, job_address: str)
 # Render an invoice to a PDF on disk. Returns the file path to store in
 # invoice.pdf_path. Called at send (is_paid False) and again at mark-paid
 # (is_paid True) — same function, the status in the invoice decides the stamp.
-def generate_invoice_pdf(invoice: Invoice, client_name: str, job_address: str) -> str:
+def generate_invoice_pdf(invoice: Invoice, client_name: str, job_address: str, brand: str = "Rad Power Washing") -> str:
 
     # 1. Fill the template with this invoice's data.
     template = _jinja_env.get_template("invoice.html")
-    html_string = template.render(_build_invoice_context(invoice, client_name, job_address))
+    html_string = template.render(_build_invoice_context(invoice, client_name, job_address, brand))
 
     # 2. Make sure the output directory exists (the volume is mounted, but the
     #    folder may not exist on a fresh volume).
     os.makedirs(OUTPUT_DIR, exist_ok=True)
 
     # 3. build the destination path.
-    filename = _build_filename(client_name, invoice.invoice_number)
+    filename = _build_filename(client_name, invoice.invoice_number, "invoice")
     output_path = os.path.join(OUTPUT_DIR, filename)
 
     # 4. Render HTML -> PDF. base_url is the KEY line for the logo: it tells
@@ -114,10 +120,11 @@ def _build_estimate_context(estimate: Estimate, client_name: str, address: str) 
     return {
         "client_name": client_name,
         "address": address,
+        "brand": estimate.job_type or "Rad Power Washing",
 
         "estimate_number": estimate.estimate_number,
         "estimate_title": estimate.estimate_title,
-        "sent_data": sent_display,
+        "sent_date": sent_display,
         "status": estimate.status,
 
         "items": estimate.items,
@@ -148,7 +155,7 @@ def generate_estimate_pdf(estimate: Estimate, client_name: str, address: str) ->
     os.makedirs(OUTPUT_DIR, exist_ok=True)
 
     # Reuse the same filename helper — client name + estimate number.
-    filename = _build_filename(client_name, estimate.estimate_number)
+    filename = _build_filename(client_name, estimate.estimate_number, "estimate")
     output_path = os.path.join(OUTPUT_DIR, filename)
 
     HTML(string=html_string, base_url=TEMPLATE_DIR).write_pdf(output_path)

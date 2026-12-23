@@ -88,10 +88,7 @@ async def test_public_view_shows_customer_fields_only(client, owner_h, make_clie
         assert set(item) == PUBLIC_ITEM_FIELDS
 
 
-@known_bug("the public estimate schema includes the Owner-only email_status field")
 async def test_public_view_hides_owner_email_status(client, owner_h, make_client):
-    """email_status (did the Owner's email send?) is for the Owner and is always
-    empty on the customer page, so the customer page shouldn't have it."""
     e = await sent_estimate(client, owner_h, make_client)
     body = (await client.get(f"/public/estimates/{e['public_token']}")).json()
     assert "email_status" not in body

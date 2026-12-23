@@ -85,7 +85,6 @@ def test_regenerating_overwrites_same_file(pdf_dir):
     assert "PAID" in pdf_text(b)
 
 
-@known_bug("estimates and invoices share one filename pattern")
 def test_estimate_and_invoice_pdfs_do_not_collide(pdf_dir):
     """Same client + same number: both files must survive."""
     inv_path = generate_invoice_pdf(make_invoice(), "Jane Doe", "A")
@@ -138,7 +137,6 @@ def test_paid_invoice_shows_paid_date():
     assert "Paid Apr 01, 2026" in text
 
 
-@known_bug("a line item with no description prints the word None")
 def test_invoice_blank_description_prints_blank():
     inv_items = [InvoiceItem(name="House Wash", description=None, unit_price=100.0, quantity=2)]
     text = invoice_text(items=inv_items)
@@ -174,7 +172,6 @@ def test_other_pdf_dates_use_business_local_day(render, expected):
     assert "Mar 03, 2026" not in text and "Mar 18, 2026" not in text
 
 
-@known_bug("templates don't escape HTML: typed tags become markup")
 def test_invoice_prints_names_as_plain_text():
     text = pdf_text(generate_invoice_pdf(make_invoice(), "<b>Jane</b> & Co", "1 Main St"))
     assert "<b>Jane</b> & Co" in text
@@ -209,12 +206,10 @@ def test_approved_estimate_shows_stamp_signer_and_date():
     assert "APPROVED" in text.replace("APPROVED & SIGNED", "")      # the stamp itself
 
 
-@known_bug("context key is sent_data, template reads sent_date")
 def test_estimate_shows_sent_date():
     assert "Sent Mar 02, 2026" in estimate_text()
 
 
-@known_bug("a line item with no description prints the word None")
 def test_estimate_blank_description_prints_blank():
     items = [EstimateItem(name="House Wash", description=None, unit_price=125.0, quantity=2)]
     text = estimate_text(items=items)
@@ -222,7 +217,6 @@ def test_estimate_blank_description_prints_blank():
     assert "None" not in text
 
 
-@known_bug("templates don't escape HTML: typed tags become markup")
 def test_estimate_signature_prints_as_plain_text():
     """Once approval rebuilds the PDF, anyone with the link types the signature."""
     text = estimate_text(status="Approved", signature="<i>Pat</i> <b>Signer</b>",
@@ -234,9 +228,7 @@ def test_estimate_signature_prints_as_plain_text():
 # Brand (through the API, since the brand comes from the job)
 # ---------------------------------------------------------------------------
 
-@known_bug("both templates always print Rad Power Washing")
-async def test_rad_renovations_invoice_pdf_uses_its_brand(client, db, owner_h, make_client,
-                                                          make_job):
+async def test_rad_renovations_invoice_pdf_uses_its_brand(client, db, owner_h, make_client, make_job):
     c = await make_client(name="Jane Doe", email="jane@x.com")
     j = await make_job(client=c, job_type="Rad Renovations", status="Completed")
     inv = (await client.post("/invoices/", json={"job_id": j.id, "items": SAMPLE_ITEMS},
@@ -247,7 +239,6 @@ async def test_rad_renovations_invoice_pdf_uses_its_brand(client, db, owner_h, m
     assert "Rad Power Washing" not in text
 
 
-@known_bug("both templates always print Rad Power Washing")
 async def test_rad_renovations_estimate_pdf_uses_its_brand(client, db, owner_h, make_client):
     c = await make_client(name="Jane Doe", email="jane@x.com")
     est = (await client.post("/estimates/", json={

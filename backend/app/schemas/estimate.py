@@ -70,6 +70,11 @@ class EstimateRead(BaseModel):
     # The children, nested on the way out too - each shaped by estimateItemRead
     items: list[EstimateItemRead] = []
 
+    # Per-response signal, set ONLY during a send/resend operation — "sent" or
+    # "failed". Not a DB column; it reflects whether the email went out on THIS
+    # response, and is None on any other response (list, get, update).
+    email_status: str | None = None
+
     model_config = {
         "from_attributes": True
     }
@@ -101,12 +106,6 @@ class EstimatePublicRead(BaseModel):
     # Frozen tax display 
     tax_name: str | None = None 
     tax_percentage: float | None = None 
-
-    # Per-response signal, set ONLY during a send/resend operation — "sent" or
-    # "failed". Not a DB column; it reflects whether the email went out on THIS
-    # response. None on any other response (list, get, update), which is why it
-    # must be Optional with a default.
-    email_status: str | None = None
 
     subtotal: float 
     tax_amount: float 

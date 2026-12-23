@@ -242,7 +242,6 @@ async def test_delete_finances_not_found(client, owner_h, make_job):
 # Rules added after review: no negative money or hours
 # ---------------------------------------------------------------------------
 
-@known_bug("negative money in, costs, rates and hours are accepted")
 @pytest.mark.parametrize("field", ["money_in", "material_cost", "rate", "hours"])
 async def test_negative_amounts_rejected(client, db, owner_h, make_job, employee, field):
     j = await make_job()

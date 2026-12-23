@@ -189,7 +189,7 @@
     <div class="header">
         <img src="logo.png" alt="Rad Power Washing">
         <div>
-            <p class="business-name">Rad Power Washing</p>
+            <p class="business-name">{{ brand }}</p>
             <div class="business-details">
                 742 Brentwood Boulevard&nbsp; |&nbsp; Akron, Ohio 44321<br>
                 330-419-6860&nbsp; |&nbsp; zachr@radpw.com&nbsp; |&nbsp; www.radpowerwashing.com
@@ -244,7 +244,7 @@
             {% for item in items %}
             <tr>
                 <td>{{ item.name }}</td>
-                <td>{{ item.description }}</td>
+                <td>{{ item.description or "" }}</td>
                 <td class="num">{{ item.quantity }}</td>
                 <td class="num">${{ "%.2f"|format(item.unit_price) }}</td>
                 <td class="num">${{ "%.2f"|format(item.line_total) }}</td>

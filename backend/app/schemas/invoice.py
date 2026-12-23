@@ -1,4 +1,4 @@
-from pydantic import BaseModel 
+from pydantic import BaseModel, model_validator
 from datetime import datetime 
 from typing import Literal
 
@@ -25,6 +25,13 @@ class InvoiceCreate(BaseModel):
     # The NEW part: a field whose type is a LIST of another schema. This is
     # how one request carries the parent AND all its children together.
     items: list[InvoiceItemCreate] = []
+
+    @model_validator(mode="after")
+    def _due_days_required_for_days(self):
+        # "Due in N days" needs a positive day count; "on completion" ignores it.
+        if self.due_type == "days" and (self.due_days is None or self.due_days < 1):
+            raise ValueError("due_days must be a positive number when due_type is 'days'")
+        return self
 
 # What the API returns for a full invoice.
 class InvoiceRead(BaseModel):

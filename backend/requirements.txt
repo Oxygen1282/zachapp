@@ -6,6 +6,7 @@ asyncpg==0.31.0
 psycopg2-binary
 alembic==1.19.1
 pydantic==2.13.4
+email-validator==2.2.0
 python-dotenv
 python-jose[cryptography]
 passlib==1.7.4

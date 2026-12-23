@@ -43,7 +43,6 @@ async def test_create_item_requires_name(client, owner_h):
     assert r.status_code == 422
 
 
-@known_bug("blank catalog names are accepted")
 @pytest.mark.parametrize("name", ["", "   "])
 async def test_item_blank_name_rejected(client, db, owner_h, name):
     r = await client.post("/items/", json={"name": name}, headers=owner_h)
@@ -107,8 +106,7 @@ async def test_delete_item_not_found(client, owner_h):
     assert_not_found(r)
 
 
-async def test_deleting_catalog_item_keeps_existing_estimate_lines(client, owner_h,
-                                                                   make_client):
+async def test_deleting_catalog_item_keeps_existing_estimate_lines(client, owner_h, make_client):
     """Line items are copied onto estimates, so removing the catalog entry must
     not touch estimates that already use it."""
     c = await make_client()
@@ -146,7 +144,6 @@ async def test_create_material_requires_name(client, owner_h):
     assert r.status_code == 422
 
 
-@known_bug("blank catalog names are accepted")
 @pytest.mark.parametrize("name", ["", "   "])
 async def test_material_blank_name_rejected(client, owner_h, name):
     r = await client.post("/materials/", json={"name": name}, headers=owner_h)
