@@ -184,6 +184,7 @@ async def _build_public_view(db: AsyncSession, estimate) -> EstimatePublicRead:
         date_sent=estimate.date_sent,
         signature=estimate.signature,
         signed_date=estimate.signed_date,
+        change_request=estimate.change_request,
 
         tax_name=estimate.tax_name,
         tax_percentage=estimate.tax_percentage,

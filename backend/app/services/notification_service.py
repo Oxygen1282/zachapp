@@ -94,7 +94,13 @@ async def notify_invoice_first_view(db: AsyncSession, invoice, client_name: str)
 # Invoices: marked paid. client_name passed in from the caller (same as above).
 async def notify_invoice_paid(db: AsyncSession, invoice, client_name: str) -> None:
     number = invoice.invoice_number if invoice.invoice_number else "—"
-    message = f"Invoice #{number}: {client_name}'s paid the invoice."
+    message = f"Invoice #{number}: {client_name} paid the invoice."
+    await create_notification(db, "Invoices", message, "owner")
+
+# Invoices: voided invoice paid. 
+async def notify_voided_invoice_payment(db: AsyncSession, invoice) -> None:
+    number = invoice.invoice_number if invoice.invoice_number else "—"
+    message = f"Invoice #{number}: a payment arrived for a VOIDED invoice — review and refund."
     await create_notification(db, "Invoices", message, "owner")
 
 # ---------------------------------------------------------------------------

@@ -7,6 +7,7 @@ from core.security import verify_password
 import secrets
 
 from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
 
 from fastapi import HTTPException
 
@@ -18,6 +19,7 @@ from models.item import Item
 from models.tax_location import TaxLocation
 from models.user import User
 
+from services.numbering_service import next_number
 from services.email_service import send_email
 from services.email_templates import build_estimate_email
 from services.pdf_service import generate_estimate_pdf
@@ -33,6 +35,12 @@ from schemas.estimate import EstimateCreate, DeleteEstimateRequest
 # Helpers
 # ---------------------------------------------------------------------------
 
+# Round a money value to the nearest cent, half up. Python's round() uses
+# banker's rounding, and a float like 3.645 is stored slightly off, so go
+# through Decimal(str(...)) to get the intended half-up result.
+def _round_cents(value: float) -> float:
+    return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
 # Compute subtotal, tax, and total on an estimate, in one place.
 #
 # The tax RATE is passed in rather than read inside here, because it comes
@@ -41,19 +49,19 @@ from schemas.estimate import EstimateCreate, DeleteEstimateRequest
 #   - Sent (later): the FROZEN tax_percentage stored on the estimate.
 # Passing the rate in lets both cases reuse this exact math.
 def _recompute_money(estimate: Estimate, tax_percentage: float | None) -> None:
-    estimate.subtotal = sum(
+    estimate.subtotal = _round_cents(sum(
         line.unit_price * line.quantity
         for line in estimate.items
-    )
+    ))
 
     if tax_percentage:
         # percentage is stored as a percent (8.0) so divide by 100
-        estimate.tax_amount = estimate.subtotal * (tax_percentage / 100)
+        estimate.tax_amount = _round_cents(estimate.subtotal * (tax_percentage / 100))
     else:
         estimate.tax_amount = 0.0
 
     # total is ALWAYS subtotal + tax_amount, regardless of wether there's tax
-    estimate.total = estimate.subtotal + estimate.tax_amount
+    estimate.total = _round_cents(estimate.subtotal + estimate.tax_amount)
 
 # Look up the live rate for a draft's selected tax location. Returns None if
 # no location is selected (no tax). Raises if an invalid id was sent.
@@ -88,37 +96,12 @@ async def _ensure_catalog_item(db: AsyncSession, name: str, description: str | N
         db.add(Item(name=name, description=description))
 
 # Produce the next estimate number: 4-digit year + 3-digit per-year sequence,
-# e.g. "2026013" for the 13th estimate sent in 2026.
-#
-# Approach (option a): derive everything, store no counter.
-#   - Year comes from the current date (rolls over on its own each Jan 1).
-#   - Sequence = (highest sequence already used THIS year) + 1.
-# Only SENT estimates have numbers (drafts are null), so this naturally counts
+# e.g. "2026013" for the 13th estimate sent in 2026. The sequence comes from a
+# persistent counter (numbering_service.next_number) so a deleted estimate's
+# number is never reused, and two concurrent sends can't collide on it.
 async def _generate_estimate_number(db: AsyncSession)  -> str:
     year = datetime.now(timezone.utc).year 
-    year_prefix = str(year)  
-
-    # Find the highest existing estimate_number that starts with this year.
-    # We sort descending and take the top one; if none exist yet this year,
-    # there's nothing, so we start the sequence at 0.
-    result = await db.execute(
-        select(Estimate.estimate_number)
-            .where(Estimate.estimate_number.like(f"{year_prefix}%"))
-            .order_by(Estimate.estimate_number.desc())
-            .limit(1)
-    )
-    highest = result.scalar_one_or_none()
-
-    if highest is None:
-        # First estimate of the year
-        next_sequence = 1
-    else: 
-        # highest looks like "2026012" -> the last 3 chars are the sequence.
-        last_sequence = int(highest[4:])    # chars after the 4-digit year
-        next_sequence = last_sequence + 1
-
-    # Zero-pad the sequence to 3 digits and join to the year: "2026" + "013".
-    return f"{year_prefix}{next_sequence:03d}"
+    return await next_number(db, "estimate", year)
 
 # Resolve the frozen address string for an estimate, from whichever flow:
 #   Flow 2 (job_id given): use the job's existing frozen address.
@@ -174,13 +157,45 @@ async def _resolve_estimate_address(
         detail="An estimate needs a job or a client address",
     )
 
-# When an estimate is created for a job, reflect "Estimate Drafted" onto the
-# job (Flow 2). No-op if the job is already past "No Estimates".
-async def _set_job_estimate_drafted(db: AsyncSession, job_id: int) -> None:
+# The "estimate phase" of a job's lifecycle is an ordered ladder. Estimates only
+# ever drive a job within this phase; once a job has advanced beyond it
+# (Scheduled, In Progress, Completed, Paid, Canceled), estimates never move it.
+_ESTIMATE_PHASE_LEVEL = {
+    "New (No Estimates)": 0,
+    "Estimate Drafted": 1,
+    "Estimate Sent": 2,
+}
+_LEVEL_TO_STATUS = {
+    0: "New (No Estimates)",
+    1: "Estimate Drafted",
+    2: "Estimate Sent",
+}
+
+# Reflect a job's estimate-phase status from the estimates currently on it.
+# No-op unless the job is still in the estimate phase. With no estimates left the
+# job reverts to "New (No Estimates)"; otherwise any estimate that has gone out
+# (non-Draft) means "Estimate Sent", else "Estimate Drafted". Movement is
+# forward-only — a new draft never drags an already-"Estimate Sent" job back.
+async def _reflect_estimate_phase_on_job(db: AsyncSession, job_id: int | None) -> None:
+    if job_id is None:
+        return 
     result = await db.execute(select(Job).where(Job.id == job_id))
     job = result.scalar_one_or_none()
-    if job is not None and job.status == "No Estimates":
-        job.status = "Estimate Drafted"
+    if job is None or job.status not in _ESTIMATE_PHASE_LEVEL:
+        return 
+
+    est_result = await db.execute(select(Estimate.status).where(Estimate.job_id == job_id))
+    statuses = est_result.scalars().all()
+
+    if len(statuses) == 0:
+        # Last estimate removed -> back to the start of the phase.
+        job.status = "New (No Estimates)"
+        return 
+
+    computed = 2 if any(s != "Draft" for s in statuses) else 1 
+    # Forward-only: never move the job backward within the phase.
+    target = max(_ESTIMATE_PHASE_LEVEL[job.status], computed)
+    job.status = _LEVEL_TO_STATUS[target]
 
 # ---------------------------------------------------------------------------
 # Draft operations
@@ -213,6 +228,15 @@ async def create_estimate(db: AsyncSession, data: EstimateCreate) -> Estimate:
                 status_code=404,
                 detail="Job does not exist"
             )
+
+        # Same-client rule (mirrors link-job): a job-linked estimate must be
+        # created for the job's own client, never another client's.
+        if linked_job.client_id != data.client_id:
+            raise HTTPException(
+                status_code=400,
+                detail="Job belongs to a different client",
+            )
+
         job_type = linked_job.job_type
     else:
         job_type = data.job_type
@@ -261,7 +285,7 @@ async def create_estimate(db: AsyncSession, data: EstimateCreate) -> Estimate:
 
     # If this estimate is tied to a job, reflect "Estimate Drafted" onto it.
     if data.job_id is not None:
-        await _set_job_estimate_drafted(db, data.job_id)
+        await _reflect_estimate_phase_on_job(db, data.job_id)
 
     await db.commit()
     return await get_estimate_by_id(db, estimate.id)
@@ -302,6 +326,10 @@ async def update_estimate(db: AsyncSession, estimate_id: int, data: EstimateCrea
 
     estimate = await get_estimate_by_id(db, estimate_id)
 
+    # Remember the job the estimate was on; if this edit moves it off that job,
+    # the old job may need to revert to "New (No Estimates)".
+    old_job_id = estimate.job_id
+
     # Only drafts are editable. Once sent/paid it's locked.
     if estimate.status != "Draft" and estimate.status != "Awaiting Changes":
         raise HTTPException(
@@ -309,8 +337,23 @@ async def update_estimate(db: AsyncSession, estimate_id: int, data: EstimateCrea
             detail="Only draft or awaiting-changes estimates can be edited",
         )
 
+    # Validate the referenced rows BEFORE mutating the estimate. Assigning a bad
+    # id first and only checking it later lets the next query autoflush it, so
+    # Postgres' foreign key surfaces as a 500 instead of a clean 404/400. The
+    # job flow of _resolve_estimate_address checks the job but not the client,
+    # so check the client here to cover both flows.
+    client_result = await db.execute(select(Client).where(Client.id == data.client_id))
+    if client_result.scalar_one_or_none() is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Client does not exist",
+        )
+
     # Re-resolve the frozen address (the flow/source may have changed).
     address = await _resolve_estimate_address(db, data.client_id, data.job_id, data.client_address_id)
+
+    # Validates the tax location (raises 400 if it's missing) and returns its rate.
+    tax_rate = await _get_live_tax_rate(db, data.tax_location_id)
     
     # Replace the whole line set. Clearing the list deletes the old rows via
     # delete-orphan (from piece 1); re-appending creates the new ones. This
@@ -357,14 +400,17 @@ async def update_estimate(db: AsyncSession, estimate_id: int, data: EstimateCrea
             )
         )
 
-    tax_rate = await _get_live_tax_rate(db, data.tax_location_id)
     _recompute_money(estimate, tax_rate)
 
     estimate.last_modified = datetime.now(timezone.utc)
 
-    # If the job changed (or was just set), reflect "Estimate Drafted".
-    if data.job_id is not None:
-        await _set_job_estimate_drafted(db, data.job_id)
+    # Reflect the estimate phase onto the affected job(s). If the estimate was
+    # moved OFF a job, that old job may revert to "New (No Estimates)"; the new
+    # job (if any) advances. Skip the old job when it's unchanged — the new-job
+    # call already covers it.
+    if old_job_id is not None and old_job_id != data.job_id:
+        await _reflect_estimate_phase_on_job(db, old_job_id)
+    await _reflect_estimate_phase_on_job(db, data.job_id)
 
     await db.commit()
     return await get_estimate_by_id(db, estimate.id)
@@ -376,13 +422,18 @@ async def delete_estimate(db: AsyncSession, estimate_id: int, owner: User, data:
     # Non-draft estimates require the owner's password (a re-auth gate on
     # deleting something that's actually been sent). Drafts delete freely.
     if estimate.status != "Draft":
-        if not verify_password(data.password, owner.password_hash):
+        if not data.password or not verify_password(data.password, owner.password_hash):
             raise HTTPException(
                 status_code=403,
                 detail="Incorrect Password",
             )
+
+    # Capture the job before the row is gone; deleting the last estimate from a
+    # job still in the estimate phase reverts it to "New (No Estimates)".
+    job_id = estimate.job_id
     
     await db.delete(estimate)
+    await _reflect_estimate_phase_on_job(db, job_id)
     await db.commit()
 
     return {
@@ -399,6 +450,12 @@ async def delete_estimate(db: AsyncSession, estimate_id: int, owner: User, data:
 # flips to "Awaiting Response", and regenerates the PDF. The change_request is
 # left intact — it stays as a reference until the customer submits a new one.
 async def send_estimate(db: AsyncSession, estimate_id: int) -> Estimate:
+
+    # Serialize concurrent sends of the same estimate: take a row lock up front
+    # so two simultaneous sends can't both pass the Draft guard and email the
+    # customer twice. The loser blocks here, then sees the already-sent status
+    # below and is rejected — having done no work and sent no email.
+    await db.execute(select(Estimate.id).where(Estimate.id == estimate_id).with_for_update())
 
     estimate = await get_estimate_by_id(db, estimate_id)
 
@@ -473,6 +530,10 @@ async def send_estimate(db: AsyncSession, estimate_id: int) -> Estimate:
 
     estimate.last_modified = datetime.now(timezone.utc)
 
+    # A sent estimate advances its job to "Estimate Sent" (forward-only; a job
+    # already past the estimate phase is left alone).
+    await _reflect_estimate_phase_on_job(db, estimate.job_id)
+
     # ----- Commit the send FIRST -----
     # The estimate is now fully sent (number, PDF, status) and saved. Email is
     # attempted AFTER this commit so a delivery problem can never unwind the
@@ -546,6 +607,12 @@ async def resend_estimate_email(db: AsyncSession, estimate_id: int) -> Estimate:
 # acted on. Records the signature + signed date and flips to "Approved".
 async def approve_estimate(db: AsyncSession, estimate: Estimate, signature: str) -> Estimate:
 
+    # Serialize concurrent approvals (a double-clicked Approve): re-read the
+    # status under a row lock, so only the first approval flips it out of
+    # "Awaiting Response" and notifies the owner; a duplicate sees "Approved"
+    # and is rejected with 400 — the owner is notified exactly once.
+    await db.refresh(estimate, attribute_names=["status"], with_for_update=True)
+
     if estimate.status != "Awaiting Response":
         raise HTTPException(
             status_code=400,
@@ -563,6 +630,13 @@ async def approve_estimate(db: AsyncSession, estimate: Estimate, signature: str)
     estimate.status = "Approved"
 
     estimate.last_modified = datetime.now(timezone.utc)
+
+    # Rebuild the PDF so it reflects the approval — the APPROVED watermark and
+    # the signature block both key off the now-updated status/signature.
+    client_result = await db.execute(select(Client).where(Client.id == estimate.client_id))
+    client = client_result.scalar_one_or_none()
+    client_name = client.name if client is not None else ""
+    estimate.pdf_path = generate_estimate_pdf(estimate, client_name, estimate.address)
 
     await notify_estimate_approved(db, estimate)
 
@@ -617,10 +691,11 @@ async def get_estimate_by_token(db: AsyncSession, token: str) -> Estimate:
     )
     estimate = result.scalar_one_or_none()
 
-    # Not found, OR archived -> 404. We deliberately don't distinguish the two:
-    # an archived estimate should look identical to a nonexistent one to the
-    # customer (no information leak about whether it ever existed).
-    if estimate is None or estimate.is_archived:
+    # Not found, archived, OR still a draft -> 404. We deliberately don't
+    # distinguish them: a draft hasn't been sent to the customer and an archived
+    # estimate is withdrawn, so a public link to either must look identical to a
+    # nonexistent one (no information leak about whether it ever existed).
+    if estimate is None or estimate.is_archived or estimate.status == "Draft":
         raise HTTPException(
             status_code=404,
             detail="Estimate not found"
@@ -631,6 +706,11 @@ async def get_estimate_by_token(db: AsyncSession, token: str) -> Estimate:
 # Mark first-view (for the future notifications center). Stamps first_viewed_at
 # ONLY if it's currently null — captures the first open, never overwrites.
 async def mark_first_view(db: AsyncSession, estimate: Estimate) -> None:
+
+    # Serialize concurrent first views: re-read first_viewed_at under a row lock
+    # so only the first view stamps it and notifies the owner; simultaneous
+    # views see it already set and skip — the owner is notified exactly once.
+    await db.refresh(estimate, attribute_names=["first_viewed_at"], with_for_update=True)
     if estimate.first_viewed_at is None:
         estimate.first_viewed_at = datetime.now(timezone.utc)
         await notify_estimate_first_view(db, estimate)
@@ -640,6 +720,21 @@ async def mark_first_view(db: AsyncSession, estimate: Estimate) -> None:
 # updates the frozen address (in case it was corrected during conversion).
 async def link_estimate_to_job(db: AsyncSession, estimate_id: int, job_id: int, address: str) -> Estimate:
     estimate = await get_estimate_by_id(db, estimate_id)
+
+    # The job must exist (404) and belong to the same client as the estimate
+    # (400). Check before assigning so a bad link never mutates the estimate.
+    job_result = await db.execute(select(Job).where(Job.id == job_id))
+    job = job_result.scalar_one_or_none()
+    if job is None:
+        raise HTTPException(
+            status_code=404, 
+            detail="Job does not exist",
+        )
+    if job.client_id != estimate.client_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Job belongs to a different client",
+        )
 
     # Guard: only link an estimate that isn't already linked.
     if estimate.job_id is not None:
@@ -651,6 +746,10 @@ async def link_estimate_to_job(db: AsyncSession, estimate_id: int, job_id: int, 
     estimate.job_id = job_id 
     estimate.address= address   # re-freeze (may have been corrected)
     estimate.last_modified = datetime.now(timezone.utc)
+
+    # Linking advances the newly-linked job: a draft estimate -> "Estimate
+    # Drafted", an already-sent one -> "Estimate Sent" (forward-only).
+    await _reflect_estimate_phase_on_job(db, job_id)
 
     await db.commit()
     return await get_estimate_by_id(db, estimate.id)

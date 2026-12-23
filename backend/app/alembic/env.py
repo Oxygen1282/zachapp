@@ -26,6 +26,7 @@ from models.estimate import Estimate                        # noqa: F401
 from models.estimate_item import EstimateItem               # noqa: F401
 from models.notification import Notification                # noqa: F401
 from models.notification_read import NotificationRead       # noqa: F401
+from models.number_counter import NumberCounter             # noqa: F401
 # -------------------------------------------------------------------------
 
 # this is the Alembic Config object, which provides

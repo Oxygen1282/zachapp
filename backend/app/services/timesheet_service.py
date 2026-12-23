@@ -43,6 +43,11 @@ async def clock_in(db: AsyncSession, user: User) -> Timesheet:
             detail="Owners do not clock in"
         )
 
+    # Serialize concurrent clock-ins for this user: lock the user row so two
+    # simultaneous clock-ins can't both pass the open-shift check and create two
+    # shifts. The loser blocks here, then sees the open shift below and is refused.
+    await db.execute(select(User.id).where(User.id == user.id).with_for_update())
+
     # No double clock-in: if there's already an open shift, refuse.
     existing = await _get_open_shift(db, user.id)
     if existing is not None:

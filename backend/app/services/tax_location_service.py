@@ -97,6 +97,8 @@ async def delete_tax_location(db: AsyncSession, location_id: int):
         "message": "Tax location deleted"
     }
 
+# UNUSED FOR NOW: nothing in the app calls this yet (it is only covered by tests).
+# May be deleted later if it stays unused.
 # Compose a "name (percentage%)" label the way it appears on the invoice
 # summary, e.g. "Cuyahoga County (8.0%)". Handy for the picker and the PDF.
 def format_tax_label(location: TaxLocation) -> str:

@@ -14,6 +14,13 @@ async def create_user(db: AsyncSession, data: UserCreate) -> User:
             status_code=400,
             detail="A user with that email already exists",
         )
+
+    # Exactly one Owner, set at setup - never created through this endpoint
+    if data.permissions == "Owner":
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot create another Owner",
+        )
     
     user = User(
         name=data.name,
@@ -84,14 +91,29 @@ async def update_user(db: AsyncSession, user_id: int, data: UserUpdate) -> User:
             detail="A user with that email already exists"
         )
 
+    # The business always has exactly one Owner, set at setup. An update may not
+    # change who the Owner is — the Owner can't be demoted, and nobody can be
+    # promoted to Owner — though the Owner can still edit their own other fields.
+    # (Delete and deactivate guard the Owner the same way.)
+    was_owner = (user.permissions == "Owner")
+    will_be_owner = (data.permissions == "Owner")
+    if was_owner != will_be_owner:
+        raise HTTPException(
+            status_code=400,
+            detail=("The Owner's role cannot be changed" if was_owner
+                    else "Cannot promote anyone to Owner"),
+        )
+
     user.name = data.name 
     user.permissions = data.permissions 
     user.email = data.email 
     user.pay_type = data.pay_type
     user.pay_rate = data.pay_rate 
 
-    # Only change the password if a new one was provided; blank = keep current.
-    if data.password:
+    # Only change the password if a real one was provided; blank OR spaces-only
+    # = keep current. A spaces-only string is truthy, so strip() before testing,
+    # otherwise "   " would be hashed and become the password.
+    if data.password and data.password.strip():
         user.password_hash = hash_password(data.password)
 
     await db.commit()

@@ -69,7 +69,7 @@ async def create_job(db: AsyncSession, data: JobCreate) -> Job:
         address=frozen_address,
         description=data.description,
         job_type=data.job_type,
-        status=data.status if data.status else "New",
+        status=data.status if data.status else "New (No Estimates)",
         last_modified=datetime.now(timezone.utc)
     )
 
@@ -104,7 +104,9 @@ async def update_job_service(db: AsyncSession, job_id: int, data: JobUpdate):
     job = await get_job_by_id(db, job_id)
 
     job.description = data.description
-    job.status = data.status if data.status else "New"
+    # A missing status means "leave it alone" — only change it when one is given.
+    if data.status is not None:
+        job.status = data.status
 
     # Two-way job_type sync: if this job's job_type changed, update any linked
     # estimate(s) to match. A job can have multiple estimates over its life, so
